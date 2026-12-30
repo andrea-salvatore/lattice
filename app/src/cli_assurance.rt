@@ -1,0 +1,1279 @@
+#![dialect(Rust)]
+
+//! Formal verification registry, security and integrity tools, descriptive
+//! causal analysis, research workbench, reports/sessions, settings and demo.
+
+use crate::causal;
+use crate::cli_common::*;
+use crate::config;
+use crate::demo;
+use crate::formal;
+use crate::integrity;
+use crate::json::{self, Json};
+use crate::report;
+use crate::security;
+use crate::storage;
+use crate::time;
+use crate::util;
+
+// ---------------------------------------------------------------------------
+// Formal Verification
+// ---------------------------------------------------------------------------
+
+pub fn cmd_formal(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let position = positionals(args, &[]);
+    let sub = if position.is_empty() { "inventory" } else { position[0].as_str() };
+    let root = util::project_root();
+    match sub {
+        "inventory" | "registry" | "properties" => {
+            let registry = match formal::registry(&root) {
+                Ok(value) => value,
+                Err(error) => return print_json_error("formal registry", error),
+            };
+            if json_flag {
+                println!("{}", registry.stringify());
+                return EXIT_OK;
+            }
+            let counts = registry.get("counts").cloned().unwrap_or_else(Json::object);
+            let cert = registry.get("certificate").cloned().unwrap_or_else(Json::object);
+            let contracts = registry.get("core_contract_summary").cloned().unwrap_or_else(Json::object);
+            println!("FORMAL VERIFICATION REGISTRY");
+            println!("Scope: PROVED only for enumerated lattice_core contracts. No whole-program proof is claimed.");
+            println!("Core contract functions: {} | ensures clauses: {} | requires clauses: {}",
+                opt_text(contracts.get("contract_function_count")),
+                opt_text(contracts.get("ensures_clause_count")),
+                opt_text(contracts.get("requires_clause_count")));
+            println!("Certificate present: {} | consistent with core source: {} | {}",
+                opt_text(cert.get("present")),
+                opt_text(cert.get("consistent_with_current_core")),
+                opt_text(cert.get("reason")));
+            println!("Status counts: PROVED={} TESTED={} ASSUMED={} UNVERIFIED={} FAILED={}",
+                opt_text(counts.get("PROVED")),
+                opt_text(counts.get("TESTED")),
+                opt_text(counts.get("ASSUMED")),
+                opt_text(counts.get("UNVERIFIED")),
+                opt_text(counts.get("FAILED")));
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            if let Some(items) = registry.get_array("properties") {
+                for item in items {
+                    rows.push(vec![
+                        opt_text(item.get("property_id")),
+                        opt_text(item.get("status")),
+                        opt_text(item.get("category")),
+                        opt_text(item.get("statement")),
+                    ]);
+                }
+            }
+            print_table(&["Property ID", "Status", "Category", "Statement"], &[42, 11, 15, 70], &rows);
+            EXIT_OK
+        }
+        "verify" => {
+            let report = formal::verify_certificate(&root);
+            if json_flag {
+                println!("{}", report.stringify());
+            } else {
+                println!("CERTIFICATE VERIFICATION");
+                println!("Certificate          : {}", formal::certificate_path(&root));
+                println!("ok                   : {}", opt_text(report.get("ok")));
+                println!("checked files        : {}", opt_text(report.get("checked_files")));
+                println!("certificate doc SHA-256  (canonical): {}", opt_text(report.get("certificate_hash_sha256")));
+                println!("certificate file SHA-256 (raw bytes): {}", opt_text(report.get("certificate_file_sha256")));
+                println!("Errors               : {}", opt_text(report.get("errors")));
+                println!("{}", opt_text(report.get("note")));
+            }
+            if report.get_bool("ok") == Some(true) { EXIT_OK } else { EXIT_RUNTIME }
+        }
+        "certificate" => {
+            match formal::load_certificate(&root) {
+                Ok(cert) => {
+                    if json_flag {
+                        println!("{}", cert.stringify());
+                    } else {
+                        println!("VERIFICATION CERTIFICATE {}", formal::certificate_path(&root));
+                        println!("{}", cert.stringify());
+                    }
+                    EXIT_OK
+                }
+                Err(error) => print_json_error("formal certificate", error),
+            }
+        }
+        "core" => {
+            let registry = match formal::registry(&root) {
+                Ok(value) => value,
+                Err(error) => return print_json_error("formal core", error),
+            };
+            let contracts = registry.get("core_contract_summary").cloned().unwrap_or_else(Json::object);
+            if json_flag {
+                println!("{}", contracts.stringify());
+                return EXIT_OK;
+            }
+            println!("CORE CONTRACTS (source inventory of core/src/lib.rt)");
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            if let Some(items) = contracts.get_array("functions") {
+                for item in items {
+                    rows.push(vec![
+                        opt_text(item.get("name")),
+                        opt_text(item.get("requires_clauses")),
+                        opt_text(item.get("ensures_clauses")),
+                        opt_text(item.get("has_contract")),
+                    ]);
+                }
+            }
+            print_table(&["Function", "Requires", "Ensures", "Contract"], &[44, 10, 10, 10], &rows);
+            println!("Source inventory only; proof confidence requires the Rattle/AnTT proof-checking build and a matching certificate.");
+            EXIT_OK
+        }
+        _ => usage_error(&format!("unknown formal subcommand '{}' (use inventory|verify|certificate|core)", sub)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Security & Integrity
+// ---------------------------------------------------------------------------
+
+pub fn cmd_security(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let position = positionals(args, &["--title", "--session"]);
+    let sub = if position.is_empty() { "overview" } else { position[0].as_str() };
+    match sub {
+        "overview" => {
+            let root = match ensure_store() {
+                Ok(value) => value,
+                Err(error) => return print_json_error("security overview", error),
+            };
+            let project = util::project_root();
+            let doc = security::overview(&project, &root);
+            if json_flag {
+                println!("{}", doc.stringify());
+                return EXIT_OK;
+            }
+            let storage_report = doc.get("storage").cloned().unwrap_or_else(Json::object);
+            let audit = doc.get("audit").cloned().unwrap_or_else(Json::object);
+            let certificate = doc.get("certificate").cloned().unwrap_or_else(Json::object);
+            let counts = storage_report.get("counts").cloned().unwrap_or_else(Json::object);
+            println!("SECURITY & INTEGRITY OVERVIEW");
+            println!("Generated (UTC)       : {}", opt_text(doc.get("generated_at_utc")));
+            println!("Store root            : {}", opt_text(doc.get("store_root")));
+            println!("Storage format        : {} (SQLite used: {}, Python runtime used: {})",
+                opt_text(doc.get("storage_format")),
+                opt_text(doc.get("sqlite_used")),
+                opt_text(doc.get("python_runtime_used")));
+            println!("Audit chain           : ok={} entries={} head_seq={}",
+                opt_text(doc.get("audit_ok")),
+                opt_text(audit.get("entries_checked")),
+                opt_text(audit.get("head_seq")));
+            println!("Certificate           : ok={} checked_files={}",
+                opt_text(doc.get("certificate_ok")),
+                opt_text(certificate.get("checked_files")));
+            println!("Core source present   : {} (SHA-256 {})", opt_text(doc.get("core_source_present")), opt_text(doc.get("core_source_sha256")));
+            println!("Stored record counts  : {}", opt_text(Some(&counts)));
+            println!("Trust boundary        : {}", opt_text(doc.get("trust_boundary")));
+            if let Some(errors) = audit.get("errors") {
+                if !errors.is_null() {
+                    println!("Audit errors          : {}", opt_text(Some(errors)));
+                }
+            }
+            if let Some(errors) = certificate.get("errors") {
+                if errors.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+                    println!("Certificate errors    : {}", opt_text(Some(errors)));
+                }
+            }
+            EXIT_OK
+        }
+        "audit" => {
+            let root = match ensure_store() {
+                Ok(value) => value,
+                Err(error) => return print_json_error("security audit", error),
+            };
+            let audit = storage::verify_audit(&root);
+            if json_flag {
+                println!("{}", audit.stringify());
+            } else {
+                println!("AUDIT CHAIN VERIFICATION {}", root);
+                println!("ok              : {}", opt_text(audit.get("ok")));
+                println!("entries_checked : {}", opt_text(audit.get("entries_checked")));
+                println!("head_seq        : {}", opt_text(audit.get("head_seq")));
+                println!("errors          : {}", opt_text(audit.get("errors")));
+                println!("{}", opt_text(audit.get("note")));
+            }
+            if audit.get_bool("ok") == Some(true) { EXIT_OK } else { EXIT_RUNTIME }
+        }
+        "verify" => {
+            if position.len() < 2 {
+                return usage_error("security verify requires <bundle_directory>");
+            }
+            let result = security::verify_bundle(&position[1]);
+            if json_flag {
+                println!("{}", result.stringify());
+            } else {
+                println!("BUNDLE VERIFICATION {}", position[1]);
+                println!("ok                   : {}", opt_text(result.get("ok")));
+                println!("checked artifacts    : {}", opt_text(result.get("checked_artifacts")));
+                println!("Merkle root          : {}", opt_text(result.get("merkle_root_sha256")));
+                println!("Errors               : {}", opt_text(result.get("errors")));
+                println!("Mode                 : {} (read-only; historical bundles are not modified)", opt_text(result.get("mode")));
+                println!("{}", opt_text(result.get("authenticity_note")));
+            }
+            if result.get_bool("ok") == Some(true) { EXIT_OK } else { EXIT_RUNTIME }
+        }
+        "seal" => {
+            if position.len() < 2 {
+                return usage_error("security seal requires <bundle_directory> [--title TEXT] [--overwrite]");
+            }
+            let title = opt_value(args, "--title").unwrap_or_else(|| String::from("LATTICE sealed bundle"));
+            let overwrite = has_flag(args, "--overwrite");
+            match security::seal_bundle(&position[1], &title, overwrite) {
+                Ok(result) => {
+                    if json_flag {
+                        println!("{}", result.stringify());
+                    } else {
+                        println!("BUNDLE SEALED");
+                        println!("Directory          : {}", opt_text(result.get("directory")));
+                        println!("Manifest           : {}", opt_text(result.get("manifest_path")));
+                        println!("Artifacts sealed   : {}", opt_text(result.get("artifacts_sealed")));
+                        println!("Merkle root        : {}", opt_text(result.get("merkle_root_sha256")));
+                        println!("Verification ok    : {}", opt_text(result.get("ok")));
+                        println!("Note: manifest detects change relative to stored hashes; it is not a signature.");
+                    }
+                    EXIT_OK
+                }
+                Err(error) => print_json_error("security seal", error),
+            }
+        }
+        "proof" => {
+            if position.len() < 3 {
+                return usage_error("security proof requires <bundle_directory> <relative_artifact_path>");
+            }
+            match security::prove_artifact(&position[1], &position[2]) {
+                Ok(result) => {
+                    if json_flag {
+                        println!("{}", result.stringify());
+                    } else {
+                        println!("MERKLE INCLUSION PROOF {}", position[2]);
+                        println!("Verified against manifest: {}", opt_text(result.get("verified_against_manifest")));
+                        println!("Proof root               : {}", opt_text(result.get("proof").and_then(|p| p.get("root_sha256"))));
+                        println!("{}", opt_text(result.get("note")));
+                    }
+                    if result.get_bool("ok") == Some(true) { EXIT_OK } else { EXIT_RUNTIME }
+                }
+                Err(error) => print_json_error("security proof", error),
+            }
+        }
+        "storage" => {
+            let root = match ensure_store() {
+                Ok(value) => value,
+                Err(error) => return print_json_error("security storage", error),
+            };
+            match storage::storage_report(&root) {
+                Ok(report) => {
+                    if json_flag {
+                        println!("{}", report.stringify());
+                        return EXIT_OK;
+                    }
+                    println!("RATTLE-NATIVE STORAGE REPORT");
+                    println!("Root          : {}", root);
+                    println!("Schema        : {}", opt_text(report.get("meta").and_then(|m| m.get("schema_version"))));
+                    println!("Format        : {} (SQLite used: {})", opt_text(report.get("format")), opt_text(report.get("sqlite_used")));
+                    println!("Counts        : {}", opt_text(report.get("counts")));
+                    println!("Audit         : {}", opt_text(report.get("audit").and_then(|a| a.get("ok"))));
+                    EXIT_OK
+                }
+                Err(error) => print_json_error("security storage", error),
+            }
+        }
+        "certificate" => cmd_formal(&[String::from("verify"), String::from(if json_flag { "--json" } else { "--text" })]),
+        _ => usage_error(&format!("unknown security subcommand '{}' (use overview|audit|storage|verify|seal|proof|certificate)", sub)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Causal Analysis (descriptive only)
+// ---------------------------------------------------------------------------
+
+fn load_points_file(path: &str) -> Result<(String, Json), String> {
+    let doc = json::load(path)?;
+    if let Some(_items) = doc.as_array() {
+        return Ok((String::from("series"), doc));
+    }
+    if let Some(points) = doc.get("points") {
+        let metric = doc.get_str("metric").unwrap_or("series").to_string();
+        return Ok((metric, points.clone()));
+    }
+    Err(format!("{} must contain a JSON array of points or an object with 'metric' and 'points'", path))
+}
+
+fn load_series_object(path: &str, fallback_metric: &str) -> Result<Json, String> {
+    let (metric, points) = load_points_file(path)?;
+    let name = if metric == "series" { String::from(fallback_metric) } else { metric };
+    Ok(Json::from_entries(vec![
+        ("metric", Json::s(&name)),
+        ("points", points),
+    ]))
+}
+
+fn experiment_points(root: &str) -> Result<Json, String> {
+    let records = storage::list_records(root, "experiments")?;
+    if records.is_empty() {
+        return Err(String::from("no stored experiments found; run 'lattice experiments run' first"));
+    }
+    let mut points: Vec<Json> = Vec::new();
+    for wrapper in &records {
+        let inner = unwrap_record(wrapper);
+        let work = inner.get("workload_result").cloned().unwrap_or_else(Json::object);
+        let ts = inner.get_str("created_at_utc").or_else(|| inner.get_str("started_at_utc")).unwrap_or("");
+        let value = inner.get_u64("duration_ns").or_else(|| work.get_u64("cpu_time_ns"));
+        if let (Some(timestamp), Some(number)) = (if ts.is_empty() { None } else { Some(ts) }, value) {
+            points.push(Json::from_entries(vec![
+                ("timestamp_utc", Json::s(timestamp)),
+                ("value", Json::u(number)),
+                ("source_record_id", wrapper.get("record_id").cloned().unwrap_or(Json::Null)),
+            ]));
+        }
+    }
+    if points.is_empty() {
+        return Err(String::from("stored experiments contain no usable timestamp/value measurements"));
+    }
+    Ok(Json::Arr(points))
+}
+
+pub fn cmd_causal(args: &[String]) -> u8 {
+    let position = positionals(args, &["--series", "--series-a", "--series-b", "--baseline", "--candidate", "--events", "--metric", "--observation", "--cause", "--evidence", "--session"]);
+    let sub = if position.is_empty() { "help" } else { position[0].as_str() };
+    match sub {
+        "analyze" => causal_analyze(args),
+        "correlate" => causal_correlate(args),
+        "compare" => causal_compare(args),
+        "hypothesis" => causal_hypothesis(args),
+        "timeline" => causal_timeline(args),
+        "help" => {
+            println!("CAUSAL ANALYSIS - descriptive only; no causal claim is established.");
+            println!("  lattice causal analyze --experiments [--metric NAME] [--json]");
+            println!("  lattice causal analyze --series <points.json> [--metric NAME] [--json]");
+            println!("  lattice causal correlate --series-a <file> --series-b <file> [--json]");
+            println!("  lattice causal compare --baseline <file> --candidate <file> [--json]");
+            println!("  lattice causal hypothesis --observation TEXT --cause TEXT [--evidence file.json]");
+            println!("  lattice causal timeline --events <file> [--series <file>]");
+            println!("Series file format: JSON array of {{timestamp_utc, value}} or object {{metric, points}}.");
+            println!("Results are stored in the Rattle-native causal collection when a store is available.");
+            EXIT_OK
+        }
+        _ => usage_error(&format!("unknown causal subcommand '{}' (use analyze|correlate|compare|hypothesis|timeline|help)", sub)),
+    }
+}
+
+fn causal_store(root: &str, explicit: Option<&str>, label: &str, title: &str, doc: &Json) -> Result<(String, String), String> {
+    let session_id = resolve_session(root, explicit, label, None)?;
+    let record = storage::record_artifact(root, "causal", "causal", &session_id, title, doc)?;
+    Ok((session_id, record.get_str("record_id").unwrap_or("").to_string()))
+}
+
+fn causal_analyze(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let root = match ensure_store() {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal analyze", error),
+    };
+    let series_path = opt_value(args, "--series");
+    let use_experiments = has_flag(args, "--experiments");
+    if series_path.is_none() && !use_experiments {
+        return usage_error("causal analyze requires --experiments or --series <file>");
+    }
+    let (default_metric, points) = if let Some(path) = &series_path {
+        match load_points_file(path) {
+            Ok((metric, pts)) => (metric, pts),
+            Err(error) => return print_json_error("causal analyze series", error),
+        }
+    } else {
+        match experiment_points(&root) {
+            Ok(pts) => (String::from("experiment.duration_ns"), pts),
+            Err(error) => return print_json_error("causal analyze experiments", error),
+        }
+    };
+    let metric = opt_value(args, "--metric").unwrap_or(default_metric);
+    let analysis = match causal::analyze_points(&metric, &points) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal analyze", error),
+    };
+    let explicit_session = opt_value(args, "--session");
+    let (session_id, record_id) = match causal_store(&root, explicit_session.as_deref(), "Causal analysis (descriptive)", &format!("Causal analysis: {}", metric), &analysis) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal analyze store", error),
+    };
+    let mut output = analysis.clone();
+    output.put("session_id", Json::s(&session_id));
+    output.put("record_id", Json::s(&record_id));
+    if json_flag {
+        println!("{}", output.stringify());
+        return EXIT_OK;
+    }
+    let stats = analysis.get("stats").cloned().unwrap_or_else(Json::object);
+    let anomalies = analysis.get("anomalies").cloned().unwrap_or_else(Json::object);
+    println!("CAUSAL ANALYSIS - DESCRIPTIVE ONLY (causal_claim: {})", opt_text(analysis.get("causal_claim")));
+    println!("Metric             : {}", metric);
+    println!("Samples            : {}", opt_text(stats.get("count")));
+    println!("Min / median / max : {} / {} / {}", opt_text(stats.get("min")), opt_text(stats.get("median")), opt_text(stats.get("max")));
+    println!("Mean (milli)       : {}", opt_text(stats.get("mean_milli")));
+    println!("Anomaly rule       : {} (threshold {} milli-MAD)", opt_text(anomalies.get("method")), opt_text(anomalies.get("threshold_milli")));
+    println!("Anomalies detected : {} (median {}, MAD {})", opt_text(anomalies.get("count")), opt_text(anomalies.get("median")), opt_text(anomalies.get("mad")));
+    if let Some(items) = anomalies.get_array("anomalies") {
+        for item in items {
+            println!("  - index {} at {} value {} direction {}",
+                opt_text(item.get("index")),
+                opt_text(item.get("timestamp_utc")),
+                opt_text(item.get("value")),
+                opt_text(item.get("direction")));
+        }
+    }
+    if let Some(hyps) = analysis.get_array("hypotheses") {
+        for item in hyps {
+            println!("Speculative hypothesis {}: {}", opt_text(item.get("hypothesis_id")), opt_text(item.get("observation")));
+            println!("  candidate cause (NOT established): {}", opt_text(item.get("candidate_cause")));
+            println!("  status: {} | causal_claim: {}", opt_text(item.get("status")), opt_text(item.get("causal_claim")));
+        }
+    }
+    println!("Session / record   : {} / {}", session_id, record_id);
+    println!("{}", opt_text(analysis.get("note")));
+    EXIT_OK
+}
+
+fn causal_correlate(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let session_a = match opt_value(args, "--series-a") {
+        Some(value) => value,
+        None => return usage_error("causal correlate requires --series-a <file>"),
+    };
+    let session_b = match opt_value(args, "--series-b") {
+        Some(value) => value,
+        None => return usage_error("causal correlate requires --series-b <file>"),
+    };
+    if session_a == session_b {
+        // Distinct paths are allowed but both sides are still parsed from file.
+    }
+    let series_a = match load_series_object(&session_a, "a") {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal correlate series-a", error),
+    };
+    let series_b = match load_series_object(&session_b, "b") {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal correlate series-b", error),
+    };
+    let result = match causal::correlate(&series_a, &series_b) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal correlate", error),
+    };
+    let root = match ensure_store() {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal correlate", error),
+    };
+    let explicit_session = opt_value(args, "--session");
+    let (session_id, record_id) = match causal_store(&root, explicit_session.as_deref(), "Causal analysis (correlation)", "Causal correlation (descriptive)", &result) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal correlate store", error),
+    };
+    let mut output = result.clone();
+    output.put("session_id", Json::s(&session_id));
+    output.put("record_id", Json::s(&record_id));
+    if json_flag {
+        println!("{}", output.stringify());
+        return EXIT_OK;
+    }
+    println!("CORRELATION - DESCRIPTIVE ONLY (causal_interpretation: {})", opt_text(result.get("causal_interpretation")));
+    println!("Series            : {} vs {}", opt_text(result.get("metric_a")), opt_text(result.get("metric_b")));
+    println!("Paired samples    : {} (exact shared timestamps only, no interpolation)", opt_text(result.get("paired_samples")));
+    println!("Pearson r         : {} (status {})", opt_text(result.get("pearson_r")), opt_text(result.get("status")));
+    println!("Session / record  : {} / {}", session_id, record_id);
+    println!("{}", opt_text(result.get("note")));
+    EXIT_OK
+}
+
+fn causal_compare(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let baseline_path = match opt_value(args, "--baseline") {
+        Some(value) => value,
+        None => return usage_error("causal compare requires --baseline <file>"),
+    };
+    let candidate_path = match opt_value(args, "--candidate") {
+        Some(value) => value,
+        None => return usage_error("causal compare requires --candidate <file>"),
+    };
+    let (_ma, base_points) = match load_points_file(&baseline_path) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal compare baseline", error),
+    };
+    let (_mc, cand_points) = match load_points_file(&candidate_path) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal compare candidate", error),
+    };
+    let result = match causal::compare_series(&base_points, &cand_points) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal compare", error),
+    };
+    let root = match ensure_store() {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal compare", error),
+    };
+    let explicit_session = opt_value(args, "--session");
+    let (session_id, record_id) = match causal_store(&root, explicit_session.as_deref(), "Causal analysis (series comparison)", "Causal series comparison (descriptive)", &result) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal compare store", error),
+    };
+    if json_flag {
+        let mut output = result.clone();
+        output.put("session_id", Json::s(&session_id));
+        output.put("record_id", Json::s(&record_id));
+        println!("{}", output.stringify());
+        return EXIT_OK;
+    }
+    println!("SERIES COMPARISON - DESCRIPTIVE ONLY");
+    println!("Status                    : {}", opt_text(result.get("status")));
+    println!("Baseline stats            : {}", opt_text(result.get("baseline")));
+    println!("Candidate stats           : {}", opt_text(result.get("candidate")));
+    println!("Median diff (cand - base) : {}", opt_text(result.get("median_difference_candidate_minus_baseline")));
+    println!("Causal interpretation     : {}", opt_text(result.get("causal_interpretation")));
+    println!("{}", opt_text(result.get("note")));
+    println!("Session / record          : {} / {}", session_id, record_id);
+    EXIT_OK
+}
+
+fn causal_hypothesis(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let observation = match opt_value(args, "--observation") {
+        Some(value) => value,
+        None => return usage_error("causal hypothesis requires --observation TEXT"),
+    };
+    let cause = match opt_value(args, "--cause") {
+        Some(value) => value,
+        None => return usage_error("causal hypothesis requires --cause TEXT"),
+    };
+    let evidence = match opt_value(args, "--evidence") {
+        Some(path) => match json::load(&path) {
+            Ok(value) => value,
+            Err(error) => return print_json_error("causal hypothesis evidence", error),
+        },
+        None => Json::from_entries(vec![
+            ("kind", Json::s("unstructured_observation")),
+            ("note", Json::s("No external evidence file supplied.")),
+        ]),
+    };
+    let result = match causal::hypothesis(&observation, &cause, &evidence) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal hypothesis", error),
+    };
+    let root = match ensure_store() {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal hypothesis", error),
+    };
+    let explicit_session = opt_value(args, "--session");
+    let (session_id, record_id) = match causal_store(&root, explicit_session.as_deref(), "Causal analysis (hypothesis)", "Speculative hypothesis", &result) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal hypothesis store", error),
+    };
+    if json_flag {
+        let mut output = result.clone();
+        output.put("session_id", Json::s(&session_id));
+        output.put("record_id", Json::s(&record_id));
+        println!("{}", output.stringify());
+        return EXIT_OK;
+    }
+    println!("SPECULATIVE HYPOTHESIS (not a causal finding)");
+    println!("Hypothesis ID    : {}", opt_text(result.get("hypothesis_id")));
+    println!("Observation      : {}", opt_text(result.get("observation")));
+    println!("Candidate cause  : {}", opt_text(result.get("candidate_cause")));
+    println!("Status           : {} | causal_claim: {} | confidence: {}",
+        opt_text(result.get("status")),
+        opt_text(result.get("causal_claim")),
+        opt_text(result.get("confidence")));
+    println!("Suggested controls:");
+    if let Some(items) = result.get_array("suggested_controls") {
+        for item in items {
+            println!("  - {}", opt_text(Some(item)));
+        }
+    }
+    println!("Session / record : {} / {}", session_id, record_id);
+    EXIT_OK
+}
+
+fn causal_timeline(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let events_path = opt_value(args, "--events");
+    let series_path = opt_value(args, "--series");
+    if events_path.is_none() && series_path.is_none() {
+        return usage_error("causal timeline requires --events <file> and/or --series <file>");
+    }
+    let events = match &events_path {
+        Some(path) => match json::load(path) {
+            Ok(value) => value,
+            Err(error) => return print_json_error("causal timeline events", error),
+        },
+        None => Json::Null,
+    };
+    let series = match &series_path {
+        Some(path) => match json::load(path) {
+            Ok(value) => {
+                if value.as_array().is_some() {
+                    let metric = opt_value(args, "--metric").unwrap_or_else(|| String::from("series"));
+                    Json::Arr(vec![Json::from_entries(vec![
+                        ("metric", Json::s(&metric)),
+                        ("points", value),
+                    ])])
+                } else if value.get("points").is_some() {
+                    Json::Arr(vec![value])
+                } else {
+                    return print_json_error("causal timeline series", format!("{} must contain a JSON array of points or an object with 'metric' and 'points'", path));
+                }
+            }
+            Err(error) => return print_json_error("causal timeline series", error),
+        },
+        None => Json::Arr(Vec::new()),
+    };
+    let result = match causal::build_timeline(&events, &series) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("causal timeline", error),
+    };
+    if json_flag {
+        println!("{}", result.stringify());
+        return EXIT_OK;
+    }
+    println!("DESCRIPTIVE TIMELINE - {} entries (truncated: {})", opt_text(result.get("entry_count")), opt_text(result.get("truncated")));
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    if let Some(items) = result.get_array("entries") {
+        for item in items {
+            rows.push(vec![
+                opt_text(item.get("timestamp_utc")),
+                opt_text(item.get("kind")),
+                opt_text(item.get("source")),
+                opt_text(item.get("label")),
+            ]);
+        }
+    }
+    print_table(&["Timestamp (UTC)", "Kind", "Source", "Label"], &[29, 12, 16, 40], &rows);
+    EXIT_OK
+}
+
+// ---------------------------------------------------------------------------
+// Research Workbench
+// ---------------------------------------------------------------------------
+
+pub fn cmd_research(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let position = positionals(args, &["--kind", "--title", "--content", "--tags", "--status", "--session"]);
+    let sub = if position.is_empty() { "list" } else { position[0].as_str() };
+    match sub {
+        "list" => {
+            let root = match ensure_store() {
+                Ok(value) => value,
+                Err(error) => return print_json_error("research list", error),
+            };
+            let entries = match storage::list_research(&root) {
+                Ok(value) => value,
+                Err(error) => return print_json_error("research list", error),
+            };
+            if json_flag {
+                println!("{}", Json::Arr(entries).stringify());
+                return EXIT_OK;
+            }
+            if entries.is_empty() {
+                println!("No research entries recorded yet. Use 'lattice research add --kind hypothesis --title ... --content ...'.");
+                return EXIT_OK;
+            }
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            for item in &entries {
+                rows.push(vec![
+                    opt_text(item.get("entry_id")),
+                    opt_text(item.get("kind")),
+                    opt_text(item.get("status")),
+                    opt_text(item.get("title")),
+                    opt_text(item.get("tags")),
+                    opt_text(item.get("created_at_utc")),
+                ]);
+            }
+            println!("RESEARCH WORKBENCH - local notes and hypotheses");
+            print_table(&["Entry ID", "Kind", "Status", "Title", "Tags", "Created (UTC)"], &[44, 11, 12, 40, 18, 29], &rows);
+            println!("Entries are user-authored notes; they are not automatically verified findings.");
+            EXIT_OK
+        }
+        "add" => {
+            let root = match ensure_store() {
+                Ok(value) => value,
+                Err(error) => return print_json_error("research add", error),
+            };
+            let kind = opt_value(args, "--kind").unwrap_or_else(|| String::from("note"));
+            let title = match opt_value(args, "--title") {
+                Some(value) => value,
+                None => return usage_error("research add requires --title TEXT"),
+            };
+            let content = opt_value(args, "--content").unwrap_or_default();
+            let status = opt_value(args, "--status").unwrap_or_else(|| String::from("open"));
+            let tags_text = opt_value(args, "--tags").unwrap_or_default();
+            let mut tags: Vec<String> = Vec::new();
+            for tag in tags_text.split(',') {
+                if !tag.trim().is_empty() {
+                    tags.push(String::from(tag.trim()));
+                }
+            }
+            let session = opt_value(args, "--session");
+            let session_opt: Option<&str>;
+            match &session {
+                Some(id) => {
+                    if let Err(error) = storage::get_session(&root, id) {
+                        return print_json_error("research add session", error);
+                    }
+                    session_opt = Some(id.as_str());
+                }
+                None => session_opt = None,
+            }
+            match storage::record_research(&root, session_opt, &kind, &title, &content, tags, &status) {
+                Ok(entry) => {
+                    if json_flag {
+                        println!("{}", entry.stringify());
+                    } else {
+                        println!("Research entry recorded: {}", opt_text(entry.get("entry_id")));
+                        println!("Kind / status : {} / {}", opt_text(entry.get("kind")), opt_text(entry.get("status")));
+                        println!("Title         : {}", opt_text(entry.get("title")));
+                    }
+                    EXIT_OK
+                }
+                Err(error) => print_json_error("research add", error),
+            }
+        }
+        "status" => {
+            let root = match ensure_store() {
+                Ok(value) => value,
+                Err(error) => return print_json_error("research status", error),
+            };
+            if position.len() < 3 {
+                return usage_error("research status requires <entry_id> <open|supported|refuted|inconclusive|archived>");
+            }
+            match storage::update_research_status(&root, &position[1], &position[2]) {
+                Ok(updated) => {
+                    if json_flag {
+                        println!("{}", updated.stringify());
+                    } else {
+                        println!("Research entry {} status updated to {}", opt_text(updated.get("entry_id")), opt_text(updated.get("status")));
+                    }
+                    EXIT_OK
+                }
+                Err(error) => print_json_error("research status", error),
+            }
+        }
+        _ => usage_error(&format!("unknown research subcommand '{}' (use list|add|status)", sub)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reports & Sessions
+// ---------------------------------------------------------------------------
+
+pub fn cmd_sessions(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let position = positionals(args, &["--label"]);
+    let sub = if position.is_empty() { "list" } else { position[0].as_str() };
+    let root = match ensure_store() {
+        Ok(value) => value,
+        Err(error) => return print_json_error("sessions", error),
+    };
+    match sub {
+        "list" => {
+            let sessions = match storage::list_sessions(&root) {
+                Ok(value) => value,
+                Err(error) => return print_json_error("sessions list", error),
+            };
+            if json_flag {
+                println!("{}", Json::Arr(sessions).stringify());
+                return EXIT_OK;
+            }
+            if sessions.is_empty() {
+                println!("No sessions stored yet.");
+                return EXIT_OK;
+            }
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            for item in &sessions {
+                rows.push(vec![
+                    opt_text(item.get("session_id")),
+                    opt_text(item.get("status")),
+                    opt_text(item.get("label")),
+                    opt_text(item.get("host_system_id")),
+                    opt_text(item.get("created_at_utc")),
+                ]);
+            }
+            println!("SESSIONS (Rattle-native structured-file storage)");
+            print_table(&["Session ID", "Status", "Label", "Host system ID", "Created (UTC)"], &[44, 8, 36, 34, 29], &rows);
+            EXIT_OK
+        }
+        "show" => {
+            if position.len() < 2 {
+                return usage_error("sessions show requires <session_id>");
+            }
+            let session = match storage::get_session(&root, &position[1]) {
+                Ok(value) => value,
+                Err(error) => return print_json_error("sessions show", error),
+            };
+            let counts = count_session_records(&root, &position[1]).unwrap_or_else(|_| Json::object());
+            let linked = session_artifacts(&root, &position[1]).unwrap_or_else(|_| Vec::new());
+            let mut doc = session.clone();
+            doc.put("record_counts", counts.clone());
+            doc.put("linked_records", Json::Arr(linked));
+            if json_flag {
+                println!("{}", doc.stringify());
+                return EXIT_OK;
+            }
+            println!("SESSION {}", opt_text(session.get("session_id")));
+            println!("Label            : {}", opt_text(session.get("label")));
+            println!("Status           : {}", opt_text(session.get("status")));
+            println!("Created (UTC)    : {}", opt_text(session.get("created_at_utc")));
+            println!("Sealed (UTC)     : {}", opt_text(session.get("sealed_at_utc")));
+            println!("Host system ID   : {}", opt_text(session.get("host_system_id")));
+            println!("Record counts    : {}", opt_text(Some(&counts)));
+            EXIT_OK
+        }
+        "create" => {
+            let label = match opt_value(args, "--label") {
+                Some(value) => value,
+                None => return usage_error("sessions create requires --label TEXT"),
+            };
+            let probe = storage::new_id("session_create");
+            let capture = crate::observer::capture(&probe);
+            let host_id = capture.get_str("system_id");
+            match storage::create_session(&root, &label, host_id, Json::from_entries(vec![("created_by", Json::s("lattice sessions create"))])) {
+                Ok(session) => {
+                    if json_flag {
+                        println!("{}", session.stringify());
+                    } else {
+                        println!("Session created: {}", opt_text(session.get("session_id")));
+                        println!("Label: {} | status: {}", opt_text(session.get("label")), opt_text(session.get("status")));
+                    }
+                    EXIT_OK
+                }
+                Err(error) => print_json_error("sessions create", error),
+            }
+        }
+        "seal" => {
+            if position.len() < 2 {
+                return usage_error("sessions seal requires <session_id>");
+            }
+            match storage::seal_session(&root, &position[1]) {
+                Ok(session) => {
+                    if json_flag {
+                        println!("{}", session.stringify());
+                    } else {
+                        println!("Session sealed: {} at {}", opt_text(session.get("session_id")), opt_text(session.get("sealed_at_utc")));
+                    }
+                    EXIT_OK
+                }
+                Err(error) => print_json_error("sessions seal", error),
+            }
+        }
+        _ => usage_error(&format!("unknown sessions subcommand '{}' (use list|show|create|seal)", sub)),
+    }
+}
+
+fn session_artifacts(root: &str, session_id: &str) -> Result<Vec<Json>, String> {
+    let mut out: Vec<Json> = Vec::new();
+    for collection in storage::COLLECTIONS {
+        if *collection == "sessions" {
+            continue;
+        }
+        let records = storage::list_records(root, collection)?;
+        for wrapper in records {
+            if wrapper.get_str("session_id") == Some(session_id) {
+                out.push(Json::from_entries(vec![
+                    ("collection", Json::s(collection)),
+                    ("record_id", wrapper.get("record_id").cloned().unwrap_or(Json::Null)),
+                    ("title", wrapper.get("title").cloned().unwrap_or(Json::Null)),
+                    ("recorded_at_utc", wrapper.get("recorded_at_utc").cloned().unwrap_or(Json::Null)),
+                ]));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn count_session_records(root: &str, session_id: &str) -> Result<Json, String> {
+    let mut counts = Json::object();
+    let linked = session_artifacts(root, session_id)?;
+    for collection in storage::COLLECTIONS {
+        if *collection == "sessions" {
+            continue;
+        }
+        let mut count = 0u64;
+        for item in &linked {
+            if item.get_str("collection") == Some(*collection) {
+                count += 1;
+            }
+        }
+        if count > 0 {
+            counts.put(collection, Json::u(count));
+        }
+    }
+    Ok(counts)
+}
+
+pub fn cmd_reports(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let position = positionals(args, &["--session", "--out"]);
+    let sub = if position.is_empty() { "list" } else { position[0].as_str() };
+    match sub {
+        "list" => reports_list(json_flag),
+        "verify" => {
+            if position.len() < 2 {
+                return usage_error("reports verify requires <bundle_directory>");
+            }
+            let result = security::verify_bundle(&position[1]);
+            if json_flag {
+                println!("{}", result.stringify());
+            } else {
+                println!("REPORT BUNDLE VERIFICATION {}", position[1]);
+                println!("ok                : {}", opt_text(result.get("ok")));
+                println!("checked artifacts : {}", opt_text(result.get("checked_artifacts")));
+                println!("Merkle root       : {}", opt_text(result.get("merkle_root_sha256")));
+                println!("errors            : {}", opt_text(result.get("errors")));
+            }
+            if result.get_bool("ok") == Some(true) { EXIT_OK } else { EXIT_RUNTIME }
+        }
+        "session" => {
+            let session_id = match opt_value(args, "--session") {
+                Some(value) => value,
+                None => return usage_error("reports session requires --session <session_id> [--out file.md]"),
+            };
+            let root = match ensure_store() {
+                Ok(value) => value,
+                Err(error) => return print_json_error("reports session", error),
+            };
+            let session = match storage::get_session(&root, &session_id) {
+                Ok(value) => value,
+                Err(error) => return print_json_error("reports session", error),
+            };
+            let storage_doc = match storage::storage_report(&root) {
+                Ok(value) => value,
+                Err(error) => return print_json_error("reports session", error),
+            };
+            let counts = storage_doc.get("counts").cloned().unwrap_or_else(Json::object);
+            let markdown = report::render_session_report(&session, &counts);
+            if let Some(out) = opt_value(args, "--out") {
+                match std::fs::write(&out, markdown.as_bytes()) {
+                    Ok(()) => {
+                        if json_flag {
+                            let doc = Json::from_entries(vec![
+                                ("session_id", Json::s(&session_id)),
+                                ("out_path", Json::s(&out)),
+                                ("bytes", Json::u(markdown.len() as u64)),
+                                ("sha256", Json::s(&integrity::sha256_bytes_hex(markdown.as_bytes()))),
+                            ]);
+                            println!("{}", doc.stringify());
+                        } else {
+                            println!("Session report written to {} ({} bytes)", out, markdown.len());
+                        }
+                    }
+                    Err(error) => return print_json_error("reports session --out", format!("cannot write {}: {}", out, error)),
+                }
+            } else if json_flag {
+                let doc = Json::from_entries(vec![
+                    ("session_id", Json::s(&session_id)),
+                    ("markdown", Json::s(&markdown)),
+                ]);
+                println!("{}", doc.stringify());
+            } else {
+                println!("{}", markdown);
+            }
+            EXIT_OK
+        }
+        "show" => {
+            if position.len() < 2 {
+                return usage_error("reports show requires <stored_report_record_id>");
+            }
+            let root = match ensure_store() {
+                Ok(value) => value,
+                Err(error) => return print_json_error("reports show", error),
+            };
+            match storage::load_record(&root, "reports", &position[1]) {
+                Ok(wrapper) => {
+                    if json_flag {
+                        println!("{}", wrapper.stringify());
+                    } else {
+                        let inner = unwrap_record(&wrapper);
+                        println!("STORED REPORT {}", position[1]);
+                        println!("Session        : {}", opt_text(wrapper.get("session_id")));
+                        println!("Title          : {}", opt_text(inner.get("title")));
+                        println!("Format         : {}", opt_text(inner.get("format")));
+                        println!("Path           : {}", opt_text(inner.get("path")));
+                        println!("Report SHA-256 : {}", opt_text(inner.get("report_hash_sha256")));
+                        println!("Merkle root    : {}", opt_text(inner.get("merkle_root_sha256")));
+                    }
+                    EXIT_OK
+                }
+                Err(error) => print_json_error("reports show", error),
+            }
+        }
+        _ => usage_error(&format!("unknown reports subcommand '{}' (use list|verify|session|show)", sub)),
+    }
+}
+
+fn reports_list(json_flag: bool) -> u8 {
+    let root = match ensure_store() {
+        Ok(value) => value,
+        Err(error) => return print_json_error("reports list", error),
+    };
+    let stored = storage::list_records(&root, "reports").unwrap_or_default();
+    let mut stored_rows: Vec<Json> = Vec::new();
+    for wrapper in &stored {
+        let inner = unwrap_record(wrapper);
+        stored_rows.push(Json::from_entries(vec![
+            ("record_id", wrapper.get("record_id").cloned().unwrap_or(Json::Null)),
+            ("session_id", wrapper.get("session_id").cloned().unwrap_or(Json::Null)),
+            ("title", inner.get("title").cloned().unwrap_or(Json::Null)),
+            ("path", inner.get("path").cloned().unwrap_or(Json::Null)),
+            ("merkle_root_sha256", inner.get("merkle_root_sha256").cloned().unwrap_or(Json::Null)),
+            ("recorded_at_utc", wrapper.get("recorded_at_utc").cloned().unwrap_or(Json::Null)),
+        ]));
+    }
+    let mut historical_rows: Vec<Json> = Vec::new();
+    let projects_reports = util::path_join(&util::project_root(), "reports");
+    if util::dir_exists(&projects_reports) {
+        if let Ok(entries) = std::fs::read_dir(&projects_reports) {
+            let mut names: Vec<String> = Vec::new();
+            for item in entries {
+                let Ok(entry) = item else { continue; };
+                let Ok(name) = entry.file_name().into_string() else { continue; };
+                let full = util::path_join(&projects_reports, &name);
+                if util::dir_exists(&full) {
+                    names.push(name);
+                }
+            }
+            names.sort();
+            for name in names {
+                let full = util::path_join(&projects_reports, &name);
+                let manifest_path = util::path_join(&full, integrity::MANIFEST_FILENAME);
+                let present = util::file_exists(&manifest_path);
+                let mut root_hash = String::new();
+                if present {
+                    if let Ok(manifest) = json::load(&manifest_path) {
+                        root_hash = manifest.get("merkle").and_then(|m| m.get_str("root_sha256")).unwrap_or("").to_string();
+                    }
+                }
+                let verify = if present { security::verify_bundle(&full) } else { Json::object() };
+                let status = if !present {
+                    String::from("no_manifest")
+                } else if verify.get_bool("ok") == Some(true) {
+                    String::from("verified")
+                } else {
+                    String::from("verification_failed")
+                };
+                historical_rows.push(Json::from_entries(vec![
+                    ("directory", Json::s(&name)),
+                    ("path", Json::s(&full)),
+                    ("classification", Json::s("historical sealed bundle")),
+                    ("read_only", Json::b(true)),
+                    ("manifest_present", Json::b(present)),
+                    ("verification_status", Json::s(&status)),
+                    ("merkle_root_sha256", Json::s(&root_hash)),
+                    ("note", Json::s("Historical artifact preserved byte-for-byte. Any non-English historical report is kept unchanged as a historical exception.")),
+                ]));
+            }
+        }
+    }
+    if json_flag {
+        let doc = Json::from_entries(vec![
+            ("schema_version", Json::s("lattice.reports.index.v1")),
+            ("generated_at_utc", Json::s(&time::utc_now())),
+            ("stored_reports", Json::Arr(stored_rows)),
+            ("historical_bundles", Json::Arr(historical_rows)),
+        ]);
+        println!("{}", doc.stringify());
+        return EXIT_OK;
+    }
+    println!("REPORTS & SESSIONS - report index (read-only for historical bundles)");
+    if stored_rows.is_empty() {
+        println!("No stored report references in the Rattle-native store.");
+    } else {
+        println!("Stored report references:");
+        for item in &stored_rows {
+            println!("  {} | session {} | {} | {}", opt_text(item.get("record_id")), opt_text(item.get("session_id")), opt_text(item.get("title")), opt_text(item.get("path")));
+        }
+    }
+    if historical_rows.is_empty() {
+        println!("No historical sealed bundles under reports/.");
+    } else {
+        println!("Historical sealed bundles under reports/ (never modified by LATTICE):");
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for item in &historical_rows {
+            rows.push(vec![
+                opt_text(item.get("directory")),
+                opt_text(item.get("verification_status")),
+                opt_text(item.get("manifest_present")),
+                opt_text(item.get("merkle_root_sha256")),
+            ]);
+        }
+        print_table(&["Directory", "Verification", "Manifest", "Merkle root"], &[42, 20, 9, 68], &rows);
+        println!("Historical sealed reports are preserved byte-for-byte and are not edited, re-sealed or regenerated.");
+    }
+    EXIT_OK
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+pub fn cmd_settings(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let position = positionals(args, &[]);
+    let sub = if position.is_empty() { "show" } else { position[0].as_str() };
+    match sub {
+        "show" => {
+            let (cfg, warning) = config::load_lenient();
+            let doc = Json::from_entries(vec![
+                ("schema_version", Json::s("lattice.settings_view.v1")),
+                ("config_path", Json::s(&config::config_path())),
+                ("storage_root", Json::s(&config::effective_storage_root(&cfg))),
+                ("config", cfg.clone()),
+                ("warning", match warning.clone() { Some(text) => Json::s(&text), None => Json::Null }),
+            ]);
+            if json_flag {
+                println!("{}", doc.stringify());
+                return EXIT_OK;
+            }
+            println!("SETTINGS - {}", config::config_path());
+            if let Some(text) = &warning {
+                println!("Warning: {}", text);
+            }
+            println!("Effective storage root: {}", config::effective_storage_root(&cfg));
+            if let Some(map) = cfg.as_object() {
+                let mut rows: Vec<Vec<String>> = Vec::new();
+                for (key, value) in map {
+                    rows.push(vec![String::from(key.as_str()), opt_text(Some(value))]);
+                }
+                print_table(&["Key", "Value"], &[28, 80], &rows);
+            }
+            EXIT_OK
+        }
+        "path" => {
+            if json_flag {
+                println!("{}", Json::from_entries(vec![("config_path", Json::s(&config::config_path()))]).stringify());
+            } else {
+                println!("{}", config::config_path());
+            }
+            EXIT_OK
+        }
+        "keys" => {
+            let keys = config::known_keys();
+            if json_flag {
+                println!("{}", keys.stringify());
+                return EXIT_OK;
+            }
+            println!("KNOWN SETTINGS");
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            if let Some(items) = keys.as_array() {
+                for item in items {
+                    rows.push(vec![
+                        opt_text(item.get("key")),
+                        opt_text(item.get("range")),
+                        opt_text(item.get("description")),
+                    ]);
+                }
+            }
+            print_table(&["Key", "Range / Values", "Description"], &[26, 44, 70], &rows);
+            EXIT_OK
+        }
+        "set" => {
+            if position.len() < 3 {
+                return usage_error("settings set requires <key> <value>");
+            }
+            let key = &position[1];
+            let mut value = String::new();
+            let mut index = 2usize;
+            while index < position.len() {
+                if index > 2 {
+                    value.push(' ');
+                }
+                value.push_str(&position[index]);
+                index += 1;
+            }
+            match config::set(key, &value) {
+                Ok(cfg) => {
+                    if json_flag {
+                        println!("{}", cfg.stringify());
+                    } else {
+                        println!("Updated {} = {} in {}", key, opt_text(cfg.get(key)), config::config_path());
+                    }
+                    EXIT_OK
+                }
+                Err(error) => usage_error(&error),
+            }
+        }
+        "reset" => match config::reset() {
+            Ok(cfg) => {
+                if json_flag {
+                    println!("{}", cfg.stringify());
+                } else {
+                    println!("Settings reset to defaults in {}", config::config_path());
+                }
+                EXIT_OK
+            }
+            Err(error) => print_json_error("settings reset", error),
+        },
+        _ => usage_error(&format!("unknown settings subcommand '{}' (use show|path|keys|set|reset)", sub)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Demo
+// ---------------------------------------------------------------------------
+
+pub fn cmd_demo(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let cfg = config::load();
+    let out_dir = opt_value(args, "--out-dir").or_else(|| opt_value(args, "--out"));
+    let calibration = match opt_u64(args, "--calibration-iterations") {
+        Ok(Some(value)) => value,
+        Ok(None) => cfg.get_u64("calibration_iterations").unwrap_or(500_000),
+        Err(error) => return usage_error(&error),
+    };
+    let target = match opt_u64(args, "--target-iterations") {
+        Ok(Some(value)) => value,
+        Ok(None) => cfg.get_u64("target_iterations").unwrap_or(2_000_000),
+        Err(error) => return usage_error(&error),
+    };
+    let tolerance = match opt_u64(args, "--tolerance-ppm") {
+        Ok(Some(value)) => value,
+        Ok(None) => cfg.get_u64("tolerance_ppm").unwrap_or(200_000),
+        Err(error) => return usage_error(&error),
+    };
+    let gap = match opt_u64(args, "--sample-gap-ms") {
+        Ok(Some(value)) => value,
+        Ok(None) => cfg.get_u64("sample_gap_ms").unwrap_or(200),
+        Err(error) => return usage_error(&error),
+    };
+    if has_flag(args, "--include-gpu-telemetry") {
+        eprintln!("note: GPU telemetry via external driver tools is unavailable; the Rattle observer reports GPU availability without spawning external processes.");
+    }
+    let result = match demo::run_demo(out_dir.as_deref(), calibration, target, tolerance, gap) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("demo", error),
+    };
+    if json_flag {
+        println!("{}", result.stringify());
+        return EXIT_OK;
+    }
+    println!("LATTICE DEMO - Hardware Reality vs Digital Twin (Rattle-only, single host)");
+    println!("Output directory     : {}", opt_text(result.get("out_dir")));
+    println!("Session ID           : {}", opt_text(result.get("session_id")));
+    println!("Store session ID     : {}", opt_text(result.get("store_session_id")));
+    println!("Calibration workload : {} iterations", opt_text(result.get("calibration_iterations")));
+    println!("Target workload      : {} iterations", opt_text(result.get("target_iterations")));
+    println!("Simulated CPU time   : {} ns (SIMULATED)", opt_text(result.get("predicted_cpu_time_ns")));
+    println!("Observed CPU time    : {} ns (OBSERVED)", opt_text(result.get("observed_cpu_time_ns")));
+    println!("Relative error       : {} ppm", opt_text(result.get("relative_error_ppm")));
+    println!("Declared tolerance   : {} ppm", opt_text(result.get("tolerance_ppm")));
+    println!("Comparison outcome   : {}", opt_text(result.get("status")));
+    println!("Certificate copied   : {} (verification ok: {})", opt_text(result.get("certificate_copied")), opt_text(result.get("certificate_ok")));
+    println!("Merkle root          : {}", opt_text(result.get("merkle_root_sha256")));
+    println!("Manifest verified    : {}", opt_text(result.get("manifest_verified")));
+    println!("Report               : {}", opt_text(result.get("report_path")));
+    println!("Elapsed              : {} ms", opt_text(result.get("elapsed_ms")));
+    if let Some(err) = result.get_str("store_error") {
+        println!("Store warning        : {}", err);
+    }
+    println!("Note: single-host demonstration only; not general Twin accuracy and not a whole-program proof.");
+    println!("Historical sealed bundles under reports/ are not modified.");
+    EXIT_OK
+}

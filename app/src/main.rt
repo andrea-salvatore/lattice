@@ -1,0 +1,7 @@
+#![dialect(Rust)]
+
+//! LATTICE terminal application entry point (Rattle-only).
+
+fn main() -> u8 {
+    lattice_app::cli::run_cli()
+}

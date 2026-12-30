@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LATTICE Simulated Fault Injection v1",
+  "description": "Deterministic fault simulation on an abstract model. No real effect on host, network, disk, memory or processes; epistemic_class is always SIMULATED.",
+  "$defs": {
+    "hash_ref": {
+      "type": "object",
+      "required": [
+        "algorithm",
+        "domain",
+        "canonicalization",
+        "bytes",
+        "sha256"
+      ],
+      "properties": {
+        "algorithm": {
+          "const": "sha256"
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "canonicalization": {
+          "type": "string",
+          "minLength": 1
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+    }
+  },
+  "type": "object",
+  "required": [
+    "schema_version",
+    "fault_id",
+    "created_at_utc",
+    "kind",
+    "seed",
+    "config",
+    "config_hash",
+    "simulated_only",
+    "host_effects",
+    "epistemic_class",
+    "outcome",
+    "assumptions",
+    "limitations"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "lattice.fault_simulation.v1"
+    },
+    "fault_id": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36
+    },
+    "created_at_utc": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "kind": {
+      "enum": [
+        "delay",
+        "packet_loss",
+        "buffer_corruption",
+        "io_error",
+        "resource_saturation",
+        "component_unavailable",
+        "crash",
+        "malformed_input"
+      ]
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "config": {
+      "type": "object"
+    },
+    "config_hash": {
+      "$ref": "#/$defs/hash_ref"
+    },
+    "simulated_only": {
+      "const": true
+    },
+    "host_effects": {
+      "const": "none"
+    },
+    "epistemic_class": {
+      "const": "SIMULATED"
+    },
+    "outcome": {
+      "type": "object"
+    },
+    "assumptions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "note": {
+      "type": "string"
+    }
+  }
+}

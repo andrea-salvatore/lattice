@@ -1,0 +1,441 @@
+{
+  "schema_version": "lattice.verification_certificate.v1",
+  "generated_at_utc": "2026-12-30T09:12:18.783Z",
+  "project": "LATTICE — Verified Cyber-Physical Intelligence Platform (v0.3.0, Rattle-only terminal application)",
+  "scope_summary": "Verification status of the current local LATTICE 0.3.0 workspace (no Git repository). PROVED is claimed only for the enumerated 12 pure Rattle/AnTT core contract functions when the certificate matches current core source and records a passing core proof build. The Rattle terminal application, observer, workloads, Digital Twin, experiments, simulated fault injection, formal registry, security/integrity, storage v4 with advisory locks/atomic synced writes/audit head validation, causal analysis, CLI/TUI and shell launcher/test engine are TESTED. Physical authenticity, general Digital Twin validity, causality and whole-program proof are UNVERIFIED; environment and toolchain trust are ASSUMED.",
+  "environment": {
+    "os": "Fedora Linux 45 (Workstation Edition)",
+    "kernel": "7.3.11-300.fc45.x86_64",
+    "architecture": "x86_64",
+    "cpu_model": "Intel(R) Core(TM) i7-8565U CPU @ 1.80GHz",
+    "cpu_logical": 8,
+    "memory_total_kib": 16168424,
+    "bazel": "bazel 9.4.0",
+    "project_version": "0.3.0",
+    "app_version": "0.3.0-rattle",
+    "rattle_checkout": "<RATTLE_MODULE>",
+    "rattle_commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+    "rattle_bazelversion_file": "9.3.1",
+    "rattle_compiler_sha256": "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0",
+    "rattle_compiler_bytes": 111869920,
+    "systemd_user_scope_probe": "available",
+    "python_required": false,
+    "python_runtime_used": false,
+    "sqlite_used": false,
+    "storage_format": "lattice.storage.v4",
+    "interface": "terminal application (CLI and 12-area interactive TUI); no GUI or HTTP server"
+  },
+  "core_contract_function_count": 12,
+  "core_ensures_clause_count": 17,
+  "core_requires_clause_count": 13,
+  "core_build_exit_code": 0,
+  "components": [
+    {
+      "name": "Verified Rattle core lattice_core (core/src/lib.rt)",
+      "status": "PROVED",
+      "scope": "The enumerated 12 pure core contract functions (17 ensures clauses, 13 requires clauses) are accepted by the Rattle/AnTT proof checker in the //core:lattice_core build recorded in docs/verification/evidence/core_build.log (exit code 0). Proof scope is limited to those pure functions and their AnTT specs/proofs; it does not cover I/O, parsers, observer capture, storage, JSON, SHA-256 or Merkle, CLI, TUI, reports, shell scripts, workload measurements, model assumptions, Digital Twin validity, physical truth or causality."
+    },
+    {
+      "name": "Physical observer and bounded workloads (app/src/observer.rt, app/src/workloads.rt)",
+      "status": "TESTED",
+      "scope": "Read-only /proc, /sys and /etc/os-release observation with typed metrics validated by the core; hostname is redacted, machine-id is never emitted in clear text and contributes only to the SHA-256 system_id pseudonym, no raw MAC address, serial or clear-text hardware UUID is collected, and explicit read-only provenance fields (sources.read_only, adapter.mode: read_only, epistemic_class: OBSERVED, UTC capture time) are tested. Bounded cpu, memory, storage, loopback network and concurrent workloads with explicit limits, intensive authorization and explicit gpu unavailable reporting. Covered by //app:lattice_app_test; not formally proved."
+    },
+    {
+      "name": "Digital Twin and Experiment Laboratory (app/src/twin.rt, app/src/experiments.rt)",
+      "status": "TESTED",
+      "scope": "Exact integer calibration, simulation, validation and what-if over observed/calibrated/unavailable domains; bounded experiments with real counter snapshots and descriptive comparisons (NOT_COMPARABLE when needed). Physical validity beyond the measured host, workload and session remains UNVERIFIED."
+    },
+    {
+      "name": "Simulated Fault Injection and descriptive Causal Analysis (app/src/faults.rt, app/src/causal.rt)",
+      "status": "TESTED",
+      "scope": "Eight deterministic fault scenarios operate only on abstract Twin values with simulated_only=true, host_effects=none and no_real_fault_injected=true; unknown scenarios are rejected. Causal analysis computes descriptive statistics, exact-timestamp correlations, anomalies and speculative hypotheses with causal_claim=not_established."
+    },
+    {
+      "name": "Formal Verification registry and Security & Integrity (app/src/formal.rt, app/src/integrity.rt, app/src/sha256.rt, app/src/security.rt)",
+      "status": "TESTED",
+      "scope": "Source contract inventory, 27-property registry with distinct PROVED/TESTED/ASSUMED/UNVERIFIED/FAILED statuses, certificate verification, pure Rattle SHA-256, Merkle tree/inclusion proofs, manifest seal/verify and audit overview. Certificate verification reports certificate_hash_kind=canonical-document-sha256 with certificate_hash_sha256 (canonical JSON document) separately from certificate_file_sha256 (raw certificate bytes); neither is a signature and verification does not re-run the proof checker. Integrity is tamper-evident relative to manifests/chains, not signed or authenticated against an external trusted root."
+    },
+    {
+      "name": "Rattle-native storage v4, JSON, sessions, reports and research workbench (app/src/storage.rt, app/src/json.rt, app/src/report.rt, app/src/config.rt)",
+      "status": "TESTED",
+      "scope": "lattice.storage.v4 structured JSON files with immutable records in 14 collections, advisory records.lock/audit.lock for cooperating writers, atomic synced JSON writes using a unique sibling temporary path {path}.tmp.{pid}.{monotonic_ns} plus sync_all() and cleanup, sessions, research entries, hash-chained audit log, audit head validation rejecting missing/corrupt/stale/mismatched heads and inconsistent filenames/sequences, empty-store genesis verification and rollback of appended audit entry on head-save failure, settings in validated config and English Markdown reports; metadata records sqlite_used=false and python_runtime_used=false. Advisory locks are not multi-user security; no transactions, encryption, signatures or retention/compaction exist. Covered by //app:lattice_app_test and CLI execution."
+    },
+    {
+      "name": "Terminal application: CLI and 12-area interactive TUI (app/src/cli*.rt, app/src/tui.rt, app/src/main.rt)",
+      "status": "TESTED",
+      "scope": "Non-interactive subcommands and line-oriented interactive workbench covering Overview, Hardware Explorer, Live Telemetry, Digital Twin, Experiment Laboratory, Simulated Fault Injection Laboratory, Formal Verification, Security & Integrity, Causal Analysis, Research Workbench, Reports & Sessions and Settings. All data comes from real Rattle services or live host reads; unavailable features are explicit. Verified by Rattle tests and CLI/TUI execution; not formally proved."
+    },
+    {
+      "name": "POSIX shell launcher, per-user installer and shared test engine (bin/lattice, scripts/*.sh)",
+      "status": "TESTED",
+      "scope": "Lifecycle/build/test orchestration only, verified by execution and shell syntax checks: arbitrary-CWD root resolution, dependency validation, launcher help fallback (current built binary or usage without building/requiring toolchain), duplicate-session guard, PID/token/cmdline-verified stop, XDG paths, systemd user-scope resource limits with honest fallback, safe sanitization even with an unresolved project root, NOT EXECUTED prerequisite mapped to overall BLOCKED (exit 1), per-user installer and sanitized English Desktop report. Not formally proved and contains no application logic."
+    },
+    {
+      "name": "Physical authenticity, general Digital Twin validity, causality and whole-program proof",
+      "status": "UNVERIFIED",
+      "scope": "Not established: truthfulness of kernel/firmware/driver/sensor readings, absence of manipulation, causal mechanisms behind correlations or anomalies, Digital Twin generalization beyond the measured single-host workload and session, and functional proof of the whole application or shell scripts."
+    },
+    {
+      "name": "Trusted base: Rattle/AnTT compiler, proof checker and Bazel toolchain",
+      "status": "ASSUMED",
+      "scope": "Rattle/AnTT is an external research preview assumed correct according to its own trust model; the Rattle/AnTT checkout, compiler binary and Bazel toolchain are not audited or verified by LATTICE. The external upstream //... suite is not green at the recorded checkout: the final run exited 1 after 2,077,323 ms with 4,086 tests passed and 6 FFI test targets failing to build (four //tests/ffi/callbacks targets because tests/ffi/callbacks/callers.c declares void call_once(void *) conflicting with glibc void call_once(once_flag *, void (*)(void)); two static //tests/ffi/images targets failing CppLink with missing -lc, -lstdc++ and -lm). LATTICE has no FFI/foreign usage and the external checkout is not modified; upstream //... is reported separately."
+    }
+  ],
+  "excluded_scope": [
+    "Linux kernel, firmware, drivers, sensors and hardware sources may be defective or manipulated and are not authenticated by LATTICE.",
+    "Rattle/AnTT toolchain, Bazel, build cache and external Rattle checkout are trusted base assumptions; Rattle/AnTT is an external research preview not security-audited by this project. Upstream //... full-suite health is unresolved externally: final external run exit 1 after 2,077,323 ms, 4,086 tests passed, six FFI test targets failed to build (four callbacks targets with a call_once glibc conflict; two static images targets missing static -lc, -lstdc++, -lm); LATTICE has no FFI usage.",
+    "Physical truth, accuracy or authenticity of observations; causality of deviations; generalization of the Digital Twin beyond the measured host, workload and session.",
+    "Operational security, multi-user isolation, resistance to a local attacker with the same user privileges, advisory-lock enforcement across non-cooperating processes, and hostile-input robustness beyond declared validations.",
+    "Rattle application modules, CLI, TUI, reports and shell launcher/test engine: tested, not functionally proved.",
+    "Real fault injection, privileged operations and modifications to kernel, firmware, BIOS, drivers, voltages or frequencies are not implemented.",
+    "No GUI, HTTP server, browser Workbench, SQLite database, Python runtime, PDF export or continuous telemetry daemon exists in this release.",
+    "Storage provides no transactions, encryption, signatures or retention/compaction; advisory locks coordinate cooperating writers only and are not multi-user security.",
+    "Historical sealed bundles under root reports/ are local-only, preserved byte-for-byte (including original language and v0.2.0 values), excluded from publication by the root-anchored /reports/ rule in .gitignore (never tracked or published), and are not current evidence."
+  ],
+  "evidence_files": [
+    {
+      "path": "docs/verification/evidence/environment.txt",
+      "bytes": 783,
+      "sha256": "f43bb19acc2777b38a061c02c53f1507e543ef73be0b1269977048f48bab4c37",
+      "kind": "environment",
+      "note": "Sanitized host, toolchain and RATTLE facts; no usernames, hostnames, MACs, UUIDs or serials."
+    },
+    {
+      "path": "docs/verification/evidence/core_build.log",
+      "bytes": 3238,
+      "sha256": "5cf1e6f30526b7dfbc5f98c5bf4f38f52afd22b15c3438056be95b4dc93662b9",
+      "kind": "build_log",
+      "note": "Final Rattle/AnTT proof-checking build command for //core:lattice_core; exit code 0 recorded, sanitized paths. At final verification the unchanged core actions were served from Bazel's action cache (1 action cache hit), as recorded verbatim."
+    },
+    {
+      "path": "docs/verification/evidence/core_test.log",
+      "bytes": 1767,
+      "sha256": "00220be23fa6acf97029e152e41e020e1fde5b9cbeaf443b768b5e5634b14e99",
+      "kind": "test_log",
+      "note": "Fresh execution of //core:lattice_core_test with --nocache_test_results; 9 Rattle tests passed."
+    },
+    {
+      "path": "docs/verification/evidence/app_build.log",
+      "bytes": 1559,
+      "sha256": "e84d00e58eb90928908c08a1fad502c4f56cbde1e35d2d0a84df69ea01040113",
+      "kind": "build_log",
+      "note": "Final build of //app:lattice_rattle terminal binary; sanitized paths and recorded exit code 0; final build executed 10 linux-sandbox actions."
+    },
+    {
+      "path": "docs/verification/evidence/app_test.log",
+      "bytes": 5325,
+      "sha256": "002204ad5d39d994225ea8ef518d28bd619d2b81ff18bec2943018f97198f31a",
+      "kind": "test_log",
+      "note": "Fresh execution of //app:lattice_app_test with --nocache_test_results; 54 Rattle tests passed."
+    },
+    {
+      "path": "docs/verification/evidence/source_sha256.txt",
+      "bytes": 5149,
+      "sha256": "bd79cf5f71217755ac01795b302509071a1b5687b601e472341eadaad562a6e9",
+      "kind": "sha256_inventory",
+      "note": "SHA-256 inventory of current Rattle, build, launcher, installer, packaging and schema source files (55 files)."
+    },
+    {
+      "path": "docs/verification/evidence/schemas_sha256.txt",
+      "bytes": 1923,
+      "sha256": "10efb2d0c82e934d322458faa4a17d67b3c398ac5c9349c7b34f598b30bb422f",
+      "kind": "sha256_inventory",
+      "note": "SHA-256 inventory of all 17 JSON schemas."
+    },
+    {
+      "path": "docs/verification/evidence/build_outputs_sha256.txt",
+      "bytes": 921,
+      "sha256": "17b40d3d5f3ae54a8ba35ae6ff18f7f71887d7fce05740bae6d880f197ec36a0",
+      "kind": "sha256_inventory",
+      "note": "SHA-256 inventory of actual Rattle core/app theorem, typing, contracts, tests theorem, verdict and binary outputs produced by the recorded builds."
+    }
+  ],
+  "source_files": [
+    {
+      "path": "BUILD.bazel",
+      "bytes": 204,
+      "sha256": "7a16066d84c5fa19d75c77c1c1dd33e2220127b339109e37e2f92196a78793e1"
+    },
+    {
+      "path": "MODULE.bazel",
+      "bytes": 689,
+      "sha256": "975f381aa0deaef872e4e8409da4ae92e9e1196a1b7fad0997233920e2b5e1b1"
+    },
+    {
+      "path": "app/BUILD.bazel",
+      "bytes": 429,
+      "sha256": "0b679545be2301b13ed496e4c4259df8b13a4cce611cd8f97a001a068eb1a784"
+    },
+    {
+      "path": "app/proofs/Lib.antt",
+      "bytes": 315,
+      "sha256": "28c5eff48056b3592e24144c8885a56222771edf43f81817f001e6e1266f50a6"
+    },
+    {
+      "path": "app/src/causal.rt",
+      "bytes": 17696,
+      "sha256": "8430ff4865d1760eeb7df318f9789880e3dc5bb847771e79c91354b339b8041d"
+    },
+    {
+      "path": "app/src/cli.rt",
+      "bytes": 6747,
+      "sha256": "12f8dc3b10552d4665cb780fe01a8a20d14a7be2bd924660ab0ed5636be3d8d1"
+    },
+    {
+      "path": "app/src/cli_assurance.rt",
+      "bytes": 62007,
+      "sha256": "2af84cce6182cf60e14423dad90d317dd3e749020396ab279291140d89a13627"
+    },
+    {
+      "path": "app/src/cli_common.rt",
+      "bytes": 7143,
+      "sha256": "22997f3c07b5d6587f36be65c399d1fc4106356981f555a61566a4007680cc6f"
+    },
+    {
+      "path": "app/src/cli_observe.rt",
+      "bytes": 32242,
+      "sha256": "325942699aa6f22070038e5d4d55746aa79dde9e59960cd3f675e33169f6435c"
+    },
+    {
+      "path": "app/src/cli_twin.rt",
+      "bytes": 36039,
+      "sha256": "a1e5fef9b84d6751aa0cb206f06a3dce6f786885978c26f9cffeff50e9d1f4e1"
+    },
+    {
+      "path": "app/src/config.rt",
+      "bytes": 13624,
+      "sha256": "3ac32050ab91a513fa5d0b51acfda60a546518d4c7a237145af077920260641f"
+    },
+    {
+      "path": "app/src/demo.rt",
+      "bytes": 20919,
+      "sha256": "241fbddb29439a593cba7665c5739bfafe92de3f99748801d9f1614287ffc975"
+    },
+    {
+      "path": "app/src/experiments.rt",
+      "bytes": 14462,
+      "sha256": "061c1c267a2d0e6d6a437ec2300019d94d8fdf9ed2c3148782083dbf530ace86"
+    },
+    {
+      "path": "app/src/faults.rt",
+      "bytes": 9468,
+      "sha256": "74dbd56d53fa59f2c6bfb6766fce5398e10e6ff9207dbc18a6a63d1df8920a21"
+    },
+    {
+      "path": "app/src/formal.rt",
+      "bytes": 26198,
+      "sha256": "062eb3c345c0b4abd21ef87d7b60e8c61bd5ae31b19be27ec6fcf047c7e12cbb"
+    },
+    {
+      "path": "app/src/integrity.rt",
+      "bytes": 17750,
+      "sha256": "052cc9708cc7ccf30edf437aeac08f7109b5d57fdc33db00cea76670a37f7c32"
+    },
+    {
+      "path": "app/src/json.rt",
+      "bytes": 21557,
+      "sha256": "6ce1c909742e4c75dfe78cd18084d12f8a7da36f1a0b313df79ebfc86e3065f8"
+    },
+    {
+      "path": "app/src/lib.rt",
+      "bytes": 1190,
+      "sha256": "783e5c145c7fdba61c44bcdfbe59779347298a4ec373187ca0be2b05cc7e8e6b"
+    },
+    {
+      "path": "app/src/main.rt",
+      "bytes": 132,
+      "sha256": "ead21e8aaa23f9cb353ff3d89d11d103e43db365bc8914c86ea075cdaa811256"
+    },
+    {
+      "path": "app/src/observer.rt",
+      "bytes": 36062,
+      "sha256": "9594e9d7c82e930e155c97abac6f78fc37694984c569048d0fd6e50e4cf64a8b"
+    },
+    {
+      "path": "app/src/report.rt",
+      "bytes": 18582,
+      "sha256": "95c84615867d84c2bc4cfbb6260bc8b380a019aa46505cb04aba5c583f97ef8f"
+    },
+    {
+      "path": "app/src/security.rt",
+      "bytes": 8059,
+      "sha256": "c794f0be71223519718bcf1c3cfa12f8034b4d1d063add7f16b389efa740d816"
+    },
+    {
+      "path": "app/src/sha256.rt",
+      "bytes": 8135,
+      "sha256": "0ed3a50c0821c123f511bc944f6158257633b82af337df1f709b36bfcd88a0b5"
+    },
+    {
+      "path": "app/src/storage.rt",
+      "bytes": 28365,
+      "sha256": "f7b105415849f9871fb4be97a4e368643fc213932ac98045bd2940f2a18a67d6"
+    },
+    {
+      "path": "app/src/time.rt",
+      "bytes": 3461,
+      "sha256": "23020d1e402a6b714bfe20381f1e223a8ad876f3e8409886d0a1ca38dd9709d3"
+    },
+    {
+      "path": "app/src/tui.rt",
+      "bytes": 24233,
+      "sha256": "f6fb9d270b01b52a876c5c2949f0d87d110e9c262982edd75f325b67265f31dd"
+    },
+    {
+      "path": "app/src/twin.rt",
+      "bytes": 25493,
+      "sha256": "c9b15aed861a7ef059249540f69f38dff09bbd07536d99470a863968bb765c43"
+    },
+    {
+      "path": "app/src/util.rt",
+      "bytes": 7181,
+      "sha256": "a42344c50b06d98ac3b9c942ad372e1a4f869d7995cab85eae10d1222f553f68"
+    },
+    {
+      "path": "app/src/workloads.rt",
+      "bytes": 19536,
+      "sha256": "57b4f1b0e05403f59ab3bc58e317ea2b89bbd0c2dcf079c4f3f66a15efe493cd"
+    },
+    {
+      "path": "bin/lattice",
+      "bytes": 19950,
+      "sha256": "fff3be0bf78e2b475899897c510927a483cf36014ae34857ee0b32325d43f132"
+    },
+    {
+      "path": "core/BUILD.bazel",
+      "bytes": 246,
+      "sha256": "a877942694ee4145a8d33d6c82fdbfad616d7b692b11102d1330850c64140ee3"
+    },
+    {
+      "path": "core/proofs/Lib.antt",
+      "bytes": 258,
+      "sha256": "892f7f4de3ae0ab1d98d12900f33199a980495c1d17f995be6e2d11e18c57915"
+    },
+    {
+      "path": "core/specs/Lib.antt",
+      "bytes": 3324,
+      "sha256": "b69bfb4ad377a544cbbcb0b7733a03a2be8fb70d1b2ad918b92beb4d9c35ea8c"
+    },
+    {
+      "path": "core/src/lib.rt",
+      "bytes": 10335,
+      "sha256": "a866e782d0fe99cd5f0615026f4bdaa0e92ee9d1e9aa9068e5f4b18abe5198b6"
+    },
+    {
+      "path": "packaging/lattice.desktop.in",
+      "bytes": 307,
+      "sha256": "5a0827477dec65c51d5f939dba57831555eb417bf959fe2e7a69e3819375e34a"
+    },
+    {
+      "path": "schemas/README.md",
+      "bytes": 5960,
+      "sha256": "395eca61feb814fed67dd716461cbb67680138562fbe7797718ebc182dddccd6"
+    },
+    {
+      "path": "schemas/lattice.artifact_log.v1.schema.json",
+      "bytes": 1735,
+      "sha256": "f6664111a07c5e02641c9f020c99840f064087c28ce564c9859948630116dd3d"
+    },
+    {
+      "path": "schemas/lattice.assurance.v1.schema.json",
+      "bytes": 2122,
+      "sha256": "e550d69bc4a48fa90249bd3253c2c8328d1e284532234408ba160cbf17b06a18"
+    },
+    {
+      "path": "schemas/lattice.causal_analysis.v1.schema.json",
+      "bytes": 3876,
+      "sha256": "fdaf9cb7fb75fd4eae9210b19c1816c9a02b5ab10fd739068d6b1fc38bfc43fd"
+    },
+    {
+      "path": "schemas/lattice.comparison.v1.schema.json",
+      "bytes": 10218,
+      "sha256": "7af92a1f9faaef6f33cd1bee8e465716536c37214a63fddc5a715a2f6624c056"
+    },
+    {
+      "path": "schemas/lattice.experiment.v1.schema.json",
+      "bytes": 7273,
+      "sha256": "745257eff1640bb29c4b135a312a67b7367c3602f64d596a599aa34fc47883b8"
+    },
+    {
+      "path": "schemas/lattice.experiment_counters.v1.schema.json",
+      "bytes": 3301,
+      "sha256": "e2a4a44bfec5bb189f650499c7c980fdd27ff8acbd02deb276714e324222c0f7"
+    },
+    {
+      "path": "schemas/lattice.experiment_engine.v2.schema.json",
+      "bytes": 5297,
+      "sha256": "9de2b7bab77e2d76c3185645e843955098454cc04e254786da36bd9ee51eca2e"
+    },
+    {
+      "path": "schemas/lattice.fault_simulation.v1.schema.json",
+      "bytes": 2480,
+      "sha256": "54c201ed7393207a20f0505ad2a8c48dc2fab9cbdf6885efdddcfd168fbadadf"
+    },
+    {
+      "path": "schemas/lattice.formal_inventory.v1.schema.json",
+      "bytes": 3569,
+      "sha256": "a6c07242e9c1213516921ff9e18c6de36cd285a674b0939e9687c2a66254368b"
+    },
+    {
+      "path": "schemas/lattice.integrity_manifest.v1.schema.json",
+      "bytes": 2125,
+      "sha256": "4fbbb526e3c7fd6dff00b8e64255b33f863c0dfd605559deb0de17b1df1e7006"
+    },
+    {
+      "path": "schemas/lattice.observer.capture.v1.schema.json",
+      "bytes": 16097,
+      "sha256": "597e5e28f56b57b85e682ab92c0a526d014a6dc806adeb08cd0d13f1dff64286"
+    },
+    {
+      "path": "schemas/lattice.observer.counter_snapshot.v1.schema.json",
+      "bytes": 4776,
+      "sha256": "9ffe96922a4871dcb4e8aa7854f77b4151b5192c81a4df5db63fa9091ca522b3"
+    },
+    {
+      "path": "schemas/lattice.twin_model.v1.schema.json",
+      "bytes": 6612,
+      "sha256": "8ba0f55233357434c3cc2d99b25a03af7c8b00f905f10ed2886e2d529da60f4b"
+    },
+    {
+      "path": "schemas/lattice.twin_model.v2.schema.json",
+      "bytes": 5532,
+      "sha256": "41770b2b01dffe2db3415d0345f814dcd928fe017df1c32349accecbbfaa4c9c"
+    },
+    {
+      "path": "schemas/lattice.verification_certificate.v1.schema.json",
+      "bytes": 4101,
+      "sha256": "571b5f50cac0a0bba11f57a4c5272acc25a2d6429766c0cb4c317e11983e8c8b"
+    },
+    {
+      "path": "schemas/lattice.workload_result.v1.schema.json",
+      "bytes": 2463,
+      "sha256": "3b0ffe5e4634df8dfb5bc83c405240785194f8ed579bdcafd7a4d27ef57a26d0"
+    },
+    {
+      "path": "schemas/lattice.workload_result.v2.schema.json",
+      "bytes": 5611,
+      "sha256": "dd5029861ce9a0cf5d2a2a28a11ae681fb28e2e8a1828895da757d54eb766ea0"
+    },
+    {
+      "path": "scripts/install_launcher.sh",
+      "bytes": 3875,
+      "sha256": "a864c37afae26e812422395406f761f6b2c097eb726a718e3590b54c9df9351d"
+    },
+    {
+      "path": "scripts/lattice_test_completo.sh",
+      "bytes": 39125,
+      "sha256": "577249c2382908a82c716928516bd2c9da25f1846706ef89102fcbc803f5fd1a"
+    }
+  ],
+  "notes": [
+    "PROVED applies only to the 12 enumerated pure lattice_core contract functions when the certificate matches current core source and records a passing core proof build; no whole-program proof is claimed.",
+    "The final //core:lattice_core build command recorded in core_build.log exited 0. At final verification the unchanged core proof/typing actions were served from Bazel's action cache (1 action cache hit, 1 internal); no bazel clean --expunge was used and logs are recorded verbatim.",
+    "Both test targets (//core:lattice_core_test and //app:lattice_app_test) were executed fresh with --nocache_test_results; 9 and 54 Rattle tests passed respectively. The final //app:lattice_rattle build executed 10 linux-sandbox actions and exited 0.",
+    "Evidence and certificate generation used POSIX shell, coreutils, awk, sed, /usr/bin/jq and the compiled Rattle binary only; no Python was invoked.",
+    "The app build and tests enforce CCACHE_DISABLE=1 and --action_env=CCACHE_DISABLE=1 and keep the Bazel sandbox enabled.",
+    "A separate docs/verification/evidence/verification_checks.log records post-certificate formal verify, doctor, security overview, demo and bundle verification runs; it is intentionally not listed in evidence_files to avoid self-referential hashes.",
+    "Certificate verification reports certificate_hash_kind=canonical-document-sha256, certificate_hash_sha256 (canonical JSON document) and certificate_file_sha256 (raw certificate bytes) separately; neither value is a signature and verification does not re-run the proof checker.",
+    "This certificate is a hashed evidence snapshot, not a signature, and is not a security, physical-accuracy or conformity certification.",
+    "Root historical sealed bundles under reports/ were not modified, are local-only, excluded from publication by the root-anchored /reports/ rule in .gitignore, and were never tracked or published."
+  ]
+}

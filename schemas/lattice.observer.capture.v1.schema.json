@@ -1,0 +1,710 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LATTICE Linux Observer Capture v1",
+  "description": "Read-only capture document from the Linux adapter: system, privileges, inventory, observations, counter snapshots and source diagnostics. Unavailable values are not zero.",
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+    },
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "epistemic": {
+      "enum": [
+        "OBSERVED",
+        "DERIVED",
+        "ASSUMED",
+        "UNKNOWN"
+      ]
+    },
+    "availability": {
+      "enum": [
+        "available",
+        "unavailable",
+        "degraded",
+        "error",
+        "unsupported"
+      ]
+    },
+    "common_record": {
+      "type": "object",
+      "required": [
+        "record_id",
+        "session_id",
+        "system_id",
+        "timestamp_utc",
+        "monotonic_ns",
+        "source",
+        "adapter",
+        "adapter_version",
+        "schema_version",
+        "quality"
+      ],
+      "properties": {
+        "record_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "session_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "system_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "timestamp_utc": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "monotonic_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "adapter": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "adapter_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "schema_version": {
+          "const": "lattice.observation_record.v1"
+        },
+        "quality": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "epistemic_class": {
+          "$ref": "#/$defs/epistemic"
+        }
+      }
+    },
+    "inventory_record": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/common_record"
+        },
+        {
+          "type": "object",
+          "required": [
+            "item",
+            "value",
+            "unit",
+            "metadata"
+          ],
+          "properties": {
+            "item": {
+              "type": "string",
+              "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{0,127}$"
+            },
+            "value": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "maxLength": 2048
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "unit": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 32
+            },
+            "metadata": {
+              "type": "object"
+            }
+          }
+        }
+      ]
+    },
+    "observation_record": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/common_record"
+        },
+        {
+          "type": "object",
+          "required": [
+            "metric",
+            "value",
+            "unit",
+            "availability",
+            "epistemic_class"
+          ],
+          "properties": {
+            "metric": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_.-]{0,95}$"
+            },
+            "value": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "unit": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 32
+            },
+            "availability": {
+              "$ref": "#/$defs/availability"
+            },
+            "raw_excerpt": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 1024
+            },
+            "metadata": {
+              "type": "object"
+            },
+            "algorithm": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "required": [
+                    "name",
+                    "version"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_.-]{0,95}$"
+                    },
+                    "version": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 32
+                    }
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "derived_from": {
+              "type": "array",
+              "maxItems": 32,
+              "items": {
+                "type": "string",
+                "maxLength": 128
+              }
+            }
+          }
+        }
+      ]
+    },
+    "counter_snapshot": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "snapshot_id",
+        "sequence",
+        "session_id",
+        "system_id",
+        "timestamp_utc",
+        "monotonic_ns",
+        "source",
+        "adapter",
+        "adapter_version",
+        "epistemic_class",
+        "availability",
+        "error",
+        "quality",
+        "raw_excerpt",
+        "fields"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "lattice.observer.counter_snapshot.v1"
+        },
+        "snapshot_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "session_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "system_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "timestamp_utc": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "monotonic_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "adapter": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "adapter_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "epistemic_class": {
+          "const": "OBSERVED"
+        },
+        "availability": {
+          "$ref": "#/$defs/availability"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        },
+        "quality": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "raw_excerpt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 1024
+        },
+        "fields": {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": [
+                "user",
+                "nice",
+                "system",
+                "idle"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "user": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "nice": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "system": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "idle": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "iowait": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "irq": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "softirq": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "steal": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "guest": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "guest_nice": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source_status": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "source",
+              "status",
+              "error"
+            ],
+            "properties": {
+              "source": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "status": {
+                "enum": [
+                  "ok",
+                  "unavailable",
+                  "permission_denied",
+                  "error"
+                ]
+              },
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 512
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "type": "object",
+  "required": [
+    "schema_version",
+    "capture_id",
+    "session_id",
+    "captured_at_utc",
+    "system",
+    "adapter",
+    "privileges",
+    "capture_parameters",
+    "inventory",
+    "observations",
+    "counter_snapshots",
+    "gpu_telemetry",
+    "source_status",
+    "source_errors",
+    "completeness"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "lattice.observer.capture.v1"
+    },
+    "capture_id": {
+      "$ref": "#/$defs/uuid"
+    },
+    "session_id": {
+      "$ref": "#/$defs/uuid"
+    },
+    "captured_at_utc": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "system": {
+      "type": "object",
+      "required": [
+        "system_id",
+        "system_id_method",
+        "hostname",
+        "kernel_release",
+        "architecture"
+      ],
+      "properties": {
+        "system_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "system_id_method": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "hostname": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "kernel_release": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "architecture": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "os_release": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 256
+        }
+      }
+    },
+    "adapter": {
+      "type": "object",
+      "required": [
+        "name",
+        "version",
+        "trust",
+        "process_boundary"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "trust": {
+          "const": "untrusted_adapter_output"
+        },
+        "process_boundary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      }
+    },
+    "privileges": {
+      "type": "object",
+      "required": [
+        "euid",
+        "is_root",
+        "privileged_operations_attempted",
+        "writes_attempted_by_observer"
+      ],
+      "properties": {
+        "euid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "is_root": {
+          "type": "boolean"
+        },
+        "privileged_operations_attempted": {
+          "const": false
+        },
+        "writes_attempted_by_observer": {
+          "const": false
+        }
+      }
+    },
+    "capture_parameters": {
+      "type": "object",
+      "required": [
+        "sample_gap_ms",
+        "proc_root",
+        "sys_root",
+        "include_gpu_telemetry",
+        "max_file_bytes"
+      ],
+      "properties": {
+        "sample_gap_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "proc_root": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sys_root": {
+          "type": "string",
+          "minLength": 1
+        },
+        "include_gpu_telemetry": {
+          "type": "boolean"
+        },
+        "max_file_bytes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "inventory": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "$ref": "#/$defs/inventory_record"
+      }
+    },
+    "observations": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/observation_record"
+      }
+    },
+    "counter_snapshots": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {
+        "$ref": "#/$defs/counter_snapshot"
+      }
+    },
+    "gpu_telemetry": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "status",
+            "source"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "ok",
+                "unavailable"
+              ]
+            },
+            "source": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "rows": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "string",
+                "maxLength": 512
+              }
+            }
+          }
+        }
+      ]
+    },
+    "source_status": {
+      "type": "array",
+      "maxItems": 512,
+      "items": {
+        "type": "object",
+        "required": [
+          "source",
+          "status",
+          "error"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "status": {
+            "enum": [
+              "ok",
+              "unavailable",
+              "permission_denied",
+              "error"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 512
+          }
+        }
+      }
+    },
+    "source_errors": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "required": [
+          "source",
+          "error"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "error": {
+            "type": "string",
+            "maxLength": 512
+          }
+        }
+      }
+    },
+    "completeness": {
+      "type": "object",
+      "required": [
+        "note",
+        "observation_count",
+        "available_observation_count",
+        "source_error_count",
+        "source_error_total"
+      ],
+      "properties": {
+        "note": {
+          "type": "string"
+        },
+        "observation_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "available_observation_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "source_error_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "source_error_total": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

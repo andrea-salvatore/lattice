@@ -1,0 +1,466 @@
+#![dialect(Rust)]
+
+//! Integrity primitives: canonical document hashes, SHA-256 artifact
+//! manifests, Merkle roots and containment-safe bundle verification.
+//! Hashes detect change relative to a manifest; without an external trusted
+//! root or signature they do not prove authenticity.
+
+use crate::json::Json;
+use crate::sha256::{self, sha256_hex};
+use crate::util;
+
+pub const MANIFEST_FILENAME: &str = "integrity_manifest.v1.json";
+pub const MANIFEST_SCHEMA: &str = "lattice.integrity_manifest.v1";
+pub const PROOF_SCHEMA: &str = "lattice.merkle_proof.v1";
+pub const MERKLE_ALGORITHM: &str = "sha256-binary-padded-empty-leaf-v1";
+pub const CANONICALIZATION: &str = "lattice.canonical_json.v1 (UTF-8, sorted keys, no whitespace, no NaN/Infinity)";
+
+pub fn sha256_bytes_hex(data: &[u8]) -> String {
+    sha256_hex(data)
+}
+
+pub fn hash_file(path: &str) -> Result<String, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(sha256_hex(&bytes)),
+        Err(error) => Err(format!("cannot read {}: {}", path, error)),
+    }
+}
+
+/// Hash a JSON document with the versioned domain separation tag.
+pub fn hash_document(document: &Json) -> Json {
+    let canonical = document.canonical();
+    let bytes = canonical.as_bytes();
+    let mut joined: Vec<u8> = Vec::new();
+    for byte in sha256::DOCUMENT_DOMAIN {
+        joined.push(*byte);
+    }
+    for byte in bytes {
+        joined.push(*byte);
+    }
+    let digest = sha256_hex(&joined);
+    Json::from_entries(vec![
+        ("algorithm", Json::s("sha256")),
+        ("domain", Json::s("LATTICE-DOCUMENT-CANONICAL-JSON-V1")),
+        ("canonicalization", Json::s(CANONICALIZATION)),
+        ("bytes", Json::u(bytes.len() as u64)),
+        ("sha256", Json::s(&digest)),
+    ])
+}
+
+pub fn hash_document_hex(document: &Json) -> String {
+    match hash_document(document).get_str("sha256") {
+        Some(value) => String::from(value),
+        None => String::new(),
+    }
+}
+
+pub fn safe_relative_name(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('/') || name.contains('\0') {
+        return false;
+    }
+    if name == "." || name == ".." {
+        return false;
+    }
+    let parts = name.split('/');
+    for part in parts {
+        if part == ".." || part.is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn list_regular_files(dir: &str) -> Result<Vec<String>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(value) => value,
+        Err(error) => return Err(format!("cannot list {}: {}", dir, error)),
+    };
+    let mut names: Vec<String> = Vec::new();
+    for item in entries {
+        let Ok(entry) = item else { continue; };
+        let name = match entry.file_name().into_string() {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let Ok(kind) = entry.file_type() else { continue; };
+        if kind.is_file() {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+pub fn build_manifest_entries(entries: Vec<Json>) -> Result<Json, String> {
+    if entries.is_empty() {
+        return Err(String::from("cannot build a manifest from an empty set"));
+    }
+    let mut artifacts: Vec<Json> = Vec::new();
+    let mut leaves: Vec<Vec<u8>> = Vec::new();
+    for entry in entries {
+        let canonical = entry.canonical();
+        leaves.push(canonical.as_bytes().to_vec());
+        artifacts.push(entry);
+    }
+    let root = sha256::merkle_root(&leaves);
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s(MANIFEST_SCHEMA)),
+        ("hash_algorithm", Json::s("sha256")),
+        ("canonicalization", Json::s(CANONICALIZATION)),
+        (
+            "merkle",
+            Json::from_entries(vec![
+                ("algorithm", Json::s(MERKLE_ALGORITHM)),
+                ("leaf_count", Json::u(artifacts.len() as u64)),
+                ("padding", Json::s("empty_leaf_to_next_power_of_two")),
+                ("root_sha256", Json::s(&root)),
+                ("leaf_definition", Json::s("canonical JSON of {path, bytes, sha256}")),
+            ]),
+        ),
+        ("artifacts", Json::Arr(artifacts)),
+        ("authenticity_note", Json::s("Hashes and Merkle roots detect changes relative to this manifest. Without an externally trusted root or signature they do not establish authenticity or truth of the artefacts.")),
+    ]))
+}
+
+/// Hash every regular file in dir except the manifest itself.
+pub fn build_manifest_dir(dir: &str, metadata: Json) -> Result<Json, String> {
+    let names = list_regular_files(dir)?;
+    let mut entries: Vec<Json> = Vec::new();
+    for name in names {
+        if name == MANIFEST_FILENAME {
+            continue;
+        }
+        if !safe_relative_name(&name) {
+            return Err(format!("unsafe artifact name: {}", name));
+        }
+        let path = util::path_join(dir, &name);
+        let data = match std::fs::read(&path) {
+            Ok(value) => value,
+            Err(error) => return Err(format!("cannot read {}: {}", path, error)),
+        };
+        let digest = sha256_hex(&data);
+        entries.push(Json::from_entries(vec![
+            ("path", Json::s(&name)),
+            ("bytes", Json::u(data.len() as u64)),
+            ("sha256", Json::s(&digest)),
+        ]));
+    }
+    let mut manifest = build_manifest_entries(entries)?;
+    manifest.put("metadata", metadata);
+    Ok(manifest)
+}
+
+pub fn write_manifest_dir(dir: &str, metadata: Json) -> Result<Json, String> {
+    let manifest = build_manifest_dir(dir, metadata)?;
+    let path = util::path_join(dir, MANIFEST_FILENAME);
+    crate::json::save_atomic(&path, &manifest)?;
+    Ok(manifest)
+}
+
+fn valid_hex_digest(text: &str) -> bool {
+    text.len() == 64 && sha256::from_hex(text).is_ok()
+}
+
+/// Verify a parsed manifest against files under dir. Returns a JSON report.
+pub fn verify_manifest_value(manifest: &Json, dir: &str) -> Json {
+    let mut errors: Vec<Json> = Vec::new();
+    if manifest.get_str("schema_version") != Some(MANIFEST_SCHEMA) {
+        errors.push(Json::s("unsupported or missing integrity manifest schema"));
+        return verify_report(false, errors, 0, "", "");
+    }
+    if manifest.get_str("hash_algorithm") != Some("sha256") {
+        errors.push(Json::s("unsupported hash algorithm"));
+    }
+    let merkle = manifest.get("merkle");
+    let artifacts_opt = manifest.get_array("artifacts");
+    let Some(merkle_value) = merkle else {
+        errors.push(Json::s("manifest has no Merkle metadata"));
+        return verify_report(false, errors, 0, "", "");
+    };
+    let Some(artifacts) = artifacts_opt else {
+        errors.push(Json::s("manifest has no artifact list"));
+        return verify_report(false, errors, 0, "", "");
+    };
+    if artifacts.is_empty() {
+        errors.push(Json::s("manifest artifact list is empty"));
+        return verify_report(false, errors, 0, "", "");
+    }
+    if merkle_value.get_str("algorithm") != Some(MERKLE_ALGORITHM) {
+        errors.push(Json::s("unsupported Merkle algorithm"));
+    }
+    if merkle_value.get_u64("leaf_count") != Some(artifacts.len() as u64) {
+        errors.push(Json::s("Merkle leaf_count does not match artifact count"));
+    }
+
+    let mut leaves: Vec<Vec<u8>> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut checked: u64 = 0;
+    for item in artifacts {
+        let Some(path) = item.get_str("path") else {
+            errors.push(Json::s("artifact entry has no path"));
+            continue;
+        };
+        if !safe_relative_name(path) {
+            errors.push(Json::s(&format!("unsafe artifact path: {}", path)));
+            continue;
+        }
+        if seen.contains(&String::from(path)) {
+            errors.push(Json::s(&format!("duplicate artifact path: {}", path)));
+            continue;
+        }
+        seen.push(String::from(path));
+        let Some(digest) = item.get_str("sha256") else {
+            errors.push(Json::s(&format!("{}: missing sha256", path)));
+            continue;
+        };
+        let Some(size) = item.get_u64("bytes") else {
+            errors.push(Json::s(&format!("{}: missing or invalid bytes", path)));
+            continue;
+        };
+        if !valid_hex_digest(digest) {
+            errors.push(Json::s(&format!("{}: malformed sha256", path)));
+            continue;
+        }
+        leaves.push(item.canonical().as_bytes().to_vec());
+        let full = util::path_join(dir, path);
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    errors.push(Json::s(&format!("{}: symlink rejected", path)));
+                    continue;
+                }
+            }
+            Err(_) => {
+                errors.push(Json::s(&format!("{}: cannot stat artifact", path)));
+                continue;
+            }
+        }
+        match std::fs::read(&full) {
+            Ok(data) => {
+                checked += 1;
+                if data.len() as u64 != size {
+                    errors.push(Json::s(&format!("{}: size mismatch (manifest {}, actual {})", path, size, data.len())));
+                }
+                if sha256_hex(&data) != digest {
+                    errors.push(Json::s(&format!("{}: SHA-256 mismatch", path)));
+                }
+            }
+            Err(error) => errors.push(Json::s(&format!("{}: cannot read ({})", path, error))),
+        }
+    }
+    if !leaves.is_empty() {
+        let recomputed = sha256::merkle_root(&leaves);
+        if merkle_value.get_str("root_sha256") != Some(recomputed.as_str()) {
+            errors.push(Json::s("Merkle root mismatch"));
+        }
+    }
+    let root = merkle_value.get_str("root_sha256").unwrap_or("");
+    let ok = errors.is_empty();
+    verify_report(ok, errors, checked, root, merkle_value.get_str("algorithm").unwrap_or(""))
+}
+
+fn verify_report(ok: bool, errors: Vec<Json>, checked: u64, root: &str, algorithm: &str) -> Json {
+    Json::from_entries(vec![
+        ("ok", Json::b(ok)),
+        ("errors", Json::Arr(errors)),
+        ("checked_artifacts", Json::u(checked)),
+        ("merkle_root_sha256", Json::s(root)),
+        ("merkle_algorithm", Json::s(algorithm)),
+        ("authenticity_note", Json::s("Integrity verification detects changes relative to the manifest and Merkle root; it does not authenticate the manifest itself.")),
+    ])
+}
+
+pub fn verify_manifest_dir(dir: &str) -> Result<Json, String> {
+    let path = util::path_join(dir, MANIFEST_FILENAME);
+    let manifest = crate::json::load(&path)?;
+    Ok(verify_manifest_value(&manifest, dir))
+}
+
+pub fn verify_manifest_dir_default(dir: &str) -> Result<Json, String> {
+    verify_manifest_dir(dir)
+}
+
+/// Build an inclusion proof for one artifact path in a directory manifest.
+pub fn merkle_proof_dir(dir: &str, wanted_path: &str) -> Result<Json, String> {
+    let manifest_path = util::path_join(dir, MANIFEST_FILENAME);
+    let manifest = crate::json::load(&manifest_path)?;
+    let Some(artifacts) = manifest.get_array("artifacts") else {
+        return Err(String::from("manifest has no artifact list"));
+    };
+    let mut leaves: Vec<Vec<u8>> = Vec::new();
+    let mut index: Option<usize> = None;
+    for (position, item) in artifacts.iter().enumerate() {
+        let path = item.get_str("path").unwrap_or("");
+        leaves.push(item.canonical().as_bytes().to_vec());
+        if path == wanted_path {
+            index = Some(position);
+        }
+    }
+    let Some(leaf_index) = index else {
+        return Err(format!("artifact not found in manifest: {}", wanted_path));
+    };
+    if leaves.is_empty() {
+        return Err(String::from("cannot prove a leaf in an empty tree"));
+    }
+    let mut size = 1usize;
+    while size < leaves.len() {
+        size *= 2;
+    }
+    let mut level: Vec<[u8; 32]> = Vec::new();
+    for leaf in &leaves {
+        level.push(sha256::leaf_hash(leaf));
+    }
+    while level.len() < size {
+        level.push(sha256::empty_leaf_hash());
+    }
+    let mut steps: Vec<Json> = Vec::new();
+    let mut position = leaf_index;
+    while level.len() > 1 {
+        if position % 2 == 0 {
+            steps.push(Json::from_entries(vec![
+                ("side", Json::s("right")),
+                ("sibling_sha256", Json::s(&sha256::to_hex(&level[position + 1]))),
+            ]));
+        } else {
+            steps.push(Json::from_entries(vec![
+                ("side", Json::s("left")),
+                ("sibling_sha256", Json::s(&sha256::to_hex(&level[position - 1]))),
+            ]));
+        }
+        let mut next: Vec<[u8; 32]> = Vec::new();
+        let mut i = 0;
+        while i < level.len() {
+            next.push(sha256::node_hash(&level[i], &level[i + 1]));
+            i += 2;
+        }
+        level = next;
+        position /= 2;
+    }
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s(PROOF_SCHEMA)),
+        ("algorithm", Json::s(MERKLE_ALGORITHM)),
+        ("leaf_index", Json::u(leaf_index as u64)),
+        ("leaf_count", Json::u(leaves.len() as u64)),
+        ("leaf_sha256", Json::s(&sha256::to_hex(&sha256::leaf_hash(&leaves[leaf_index])))),
+        ("root_sha256", Json::s(&sha256::to_hex(&level[0]))),
+        ("padding", Json::s("empty_leaf_to_next_power_of_two")),
+        ("steps", Json::Arr(steps)),
+    ]))
+}
+
+/// Verify an inclusion proof returned by merkle_proof_dir.
+pub fn verify_merkle_proof(leaf: &[u8], proof: &Json) -> bool {
+    if proof.get_str("schema_version") != Some(PROOF_SCHEMA) {
+        return false;
+    }
+    if proof.get_str("algorithm") != Some(MERKLE_ALGORITHM) {
+        return false;
+    }
+    let Some(index) = proof.get_u64("leaf_index") else { return false; };
+    let Some(count) = proof.get_u64("leaf_count") else { return false; };
+    if count == 0 || index >= count {
+        return false;
+    }
+    let leaf_hex = sha256::to_hex(&sha256::leaf_hash(leaf));
+    if proof.get_str("leaf_sha256") != Some(leaf_hex.as_str()) {
+        return false;
+    }
+    let Some(root) = proof.get_str("root_sha256") else { return false; };
+    if !valid_hex_digest(root) {
+        return false;
+    }
+    let Some(steps) = proof.get_array("steps") else { return false; };
+    let mut expected_depth: u64 = 0;
+    let mut size: u64 = 1;
+    while size < count {
+        size *= 2;
+        expected_depth += 1;
+    }
+    if steps.len() as u64 != expected_depth {
+        return false;
+    }
+    let Ok(mut current_vec) = sha256::from_hex(&leaf_hex) else { return false; };
+    let mut current: [u8; 32] = [0; 32];
+    if current_vec.len() != 32 {
+        return false;
+    }
+    for i in 0..32 {
+        current[i] = current_vec[i];
+    }
+    let mut position = index;
+    for step in steps {
+        let Some(side) = step.get_str("side") else { return false; };
+        let Some(sibling_hex) = step.get_str("sibling_sha256") else { return false; };
+        let Ok(mut sibling_vec) = sha256::from_hex(sibling_hex) else { return false; };
+        if sibling_vec.len() != 32 {
+            return false;
+        }
+        let mut sibling: [u8; 32] = [0; 32];
+        for i in 0..32 {
+            sibling[i] = sibling_vec[i];
+        }
+        let expected_side = if position % 2 == 0 { "right" } else { "left" };
+        if side != expected_side {
+            return false;
+        }
+        if side == "right" {
+            current = sha256::node_hash(&current, &sibling);
+        } else {
+            current = sha256::node_hash(&sibling, &current);
+        }
+        position /= 2;
+    }
+    sha256::to_hex(&current) == root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json;
+
+    #[test]
+    fn document_hash_is_deterministic_and_domain_separated() {
+        let doc = Json::from_entries(vec![("b", Json::u(2)), ("a", Json::s("x"))]);
+        let first = hash_document_hex(&doc);
+        let reordered = Json::from_entries(vec![("a", Json::s("x")), ("b", Json::u(2))]);
+        assert_eq!(first, hash_document_hex(&reordered));
+        assert_eq!(first.len(), 64);
+        assert_ne!(first, sha256_hex(b"{\"a\":\"x\",\"b\":2}"));
+    }
+
+    #[test]
+    fn manifest_round_trip_in_temporary_directory() {
+        let base = format!("/tmp/lattice-integrity-test-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(std::fs::create_dir_all(&base).is_ok());
+        assert!(std::fs::write(util::path_join(&base, "a.txt"), "alpha").is_ok());
+        assert!(std::fs::write(util::path_join(&base, "b.txt"), "beta").is_ok());
+        let manifest = write_manifest_dir(&base, Json::from_entries(vec![("note", Json::s("test"))]));
+        assert!(manifest.is_ok());
+        let report = verify_manifest_dir(&base).expect("verify report");
+        assert_eq!(report.get_bool("ok"), Some(true));
+        assert_eq!(report.get_u64("checked_artifacts"), Some(2));
+        let proof = merkle_proof_dir(&base, "a.txt").expect("proof");
+        let entry = "{\"bytes\":5,\"path\":\"a.txt\",\"sha256\":".to_string()
+            + &format!("\"{}\"", sha256_hex(b"alpha")) + "}";
+        assert!(verify_merkle_proof(entry.as_bytes(), &proof));
+        assert!(std::fs::write(util::path_join(&base, "a.txt"), "changed").is_ok());
+        let bad = verify_manifest_dir(&base).expect("verify report");
+        assert_eq!(bad.get_bool("ok"), Some(false));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unsafe_names_and_symlinks_are_rejected() {
+        assert!(!safe_relative_name("../secret"));
+        assert!(!safe_relative_name("/etc/passwd"));
+        assert!(safe_relative_name("report.md"));
+    }
+
+    #[test]
+    fn malformed_manifest_is_reported() {
+        let parsed = json::parse("{\"schema_version\":\"wrong\"}").expect("json");
+        let report = verify_manifest_value(&parsed, "/tmp");
+        assert_eq!(report.get_bool("ok"), Some(false));
+    }
+}

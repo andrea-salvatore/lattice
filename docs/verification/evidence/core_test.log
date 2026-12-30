@@ -1,0 +1,33 @@
+COMMAND: CCACHE_DISABLE=1 bazel test //core:lattice_core_test --test_output=all --nocache_test_results --override_module=rattle=<RATTLE_MODULE> --action_env=CCACHE_DISABLE=1 --color=no
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //core:lattice_core_test (0 packages loaded, 0 targets configured)
+Analyzing: target //core:lattice_core_test (0 packages loaded, 0 targets configured)
+
+INFO: Analyzed target //core:lattice_core_test (0 packages loaded, 13 targets configured).
+INFO: From Testing //core:lattice_core_test:
+==================== Test output for //core:lattice_core_test:
+ok      lattice_core::tests::codes_round_trip_for_reference_kinds
+ok      lattice_core::tests::units_are_assigned
+ok      lattice_core::tests::validation_accepts_bound_and_rejects_above
+ok      lattice_core::tests::memory_used_subtracts_available_from_total
+ok      lattice_core::tests::ratio_ppm_truncates_and_stays_bounded
+ok      lattice_core::tests::runtime_prediction_is_linear_with_truncation
+ok      lattice_core::tests::absolute_difference_is_symmetric
+ok      lattice_core::tests::relative_error_matches_truncated_ppm
+ok      lattice_core::tests::tolerance_decision_is_inclusive_at_the_boundary
+9 passed, 0 failed
+================================================================================
+INFO: Found 1 test target...
+Target //core:lattice_core_test up-to-date:
+  bazel-bin/core/lattice_core_test.sh
+INFO: Elapsed time: 0.579s, Critical Path: 0.21s
+INFO: 2 processes: 22 action cache hit, 1 internal, 2 linux-sandbox.
+INFO: Build completed successfully, 2 total actions
+//core:lattice_core_test                                                 PASSED in 0.1s
+
+Executed 1 out of 1 test: 1 test passes.
+
+ELAPSED_SECONDS=1.929
+EXIT=0

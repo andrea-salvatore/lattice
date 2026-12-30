@@ -1,0 +1,5 @@
+-- Default proof tactic for LATTICE Core.
+-- The automatic tactic is used only on goals the compiler reports; if it
+-- cannot close a goal, the build fails and an explicit proof is required.
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

@@ -1,0 +1,176 @@
+#![dialect(Rust)]
+//! Security and integrity services: bundle manifest creation and verification,
+//! Merkle inclusion proofs, audit-chain verification and certificate checks.
+//! Integrity establishes change detection relative to a manifest or chain; it
+//! is not a signature and does not authenticate an untrusted manifest.
+
+use crate::formal;
+use crate::integrity;
+use crate::json::Json;
+use crate::sha256;
+use crate::storage;
+use crate::time;
+use crate::util;
+
+pub const SECURITY_SCHEMA: &str = "lattice.security_report.v1";
+
+pub fn verify_bundle(dir: &str) -> Json {
+    if !util::dir_exists(dir) {
+        return Json::from_entries(vec![
+            ("ok", Json::b(false)),
+            ("target", Json::s(dir)),
+            ("errors", Json::Arr(vec![Json::s("directory does not exist")])),
+            ("mode", Json::s("read_only_verify")),
+        ]);
+    }
+    match integrity::verify_manifest_dir(dir) {
+        Ok(report) => Json::from_entries(vec![
+            ("ok", report.get("ok").cloned().unwrap_or(Json::b(false))),
+            ("target", Json::s(dir)),
+            ("checked_artifacts", report.get("checked_artifacts").cloned().unwrap_or(Json::u(0))),
+            ("merkle_root_sha256", report.get("merkle_root_sha256").cloned().unwrap_or(Json::Null)),
+            ("merkle_algorithm", report.get("merkle_algorithm").cloned().unwrap_or(Json::Null)),
+            ("errors", report.get("errors").cloned().unwrap_or_else(|| Json::Arr(Vec::new()))),
+            ("authenticity_note", report.get("authenticity_note").cloned().unwrap_or(Json::Null)),
+            ("mode", Json::s("read_only_verify")),
+        ]),
+        Err(error) => Json::from_entries(vec![
+            ("ok", Json::b(false)),
+            ("target", Json::s(dir)),
+            ("errors", Json::Arr(vec![Json::s(&error)])),
+            ("mode", Json::s("read_only_verify")),
+        ]),
+    }
+}
+
+/// Create a manifest for an existing directory of artifacts. The output
+/// manifest is written inside the directory; existing manifests are replaced
+/// only with `overwrite = true` after the caller explicitly requested it.
+pub fn seal_bundle(dir: &str, title: &str, overwrite: bool) -> Result<Json, String> {
+    if !util::dir_exists(dir) {
+        return Err(format!("directory does not exist: {}", dir));
+    }
+    let manifest_path = util::path_join(dir, integrity::MANIFEST_FILENAME);
+    if util::file_exists(&manifest_path) && !overwrite {
+        return Err(format!("{} already exists; pass --overwrite to re-seal", manifest_path));
+    }
+    if title.trim().is_empty() || title.len() > 200 {
+        return Err(String::from("title must be 1..=200 characters"));
+    }
+    let files = integrity::list_regular_files(dir)?;
+    let mut count: u64 = 0;
+    for name in &files {
+        if name != integrity::MANIFEST_FILENAME {
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Err(String::from("no regular files to seal in directory"));
+    }
+    let metadata = Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.bundle_metadata.v1")),
+        ("title", Json::s(title.trim())),
+        ("sealed_at_utc", Json::s(&time::utc_now())),
+        ("sealed_by", Json::s("lattice Rattle terminal application")),
+        ("language", Json::s("Rattle (Rust dialect)")),
+    ]);
+    let manifest = integrity::write_manifest_dir(dir, metadata)?;
+    let verification = integrity::verify_manifest_dir(dir)?;
+    let ok = verification.get_bool("ok").unwrap_or(false);
+    Ok(Json::from_entries(vec![
+        ("ok", Json::b(ok)),
+        ("directory", Json::s(dir)),
+        ("manifest_path", Json::s(&manifest_path)),
+        ("artifacts_sealed", Json::u(count)),
+        ("merkle_root_sha256", manifest.get("merkle").and_then(|m| m.get("root_sha256")).cloned().unwrap_or(Json::Null)),
+        ("verification", verification),
+    ]))
+}
+
+/// Generate and verify a Merkle inclusion proof for one artifact path.
+pub fn prove_artifact(dir: &str, artifact: &str) -> Result<Json, String> {
+    if !integrity::safe_relative_name(artifact) {
+        return Err(String::from("artifact must be a safe relative path inside the bundle"));
+    }
+    let proof = integrity::merkle_proof_dir(dir, artifact)?;
+    let manifest_path = util::path_join(dir, integrity::MANIFEST_FILENAME);
+    let manifest = crate::json::load(&manifest_path)?;
+    let mut leaf_ok = false;
+    if let Some(items) = manifest.get_array("artifacts") {
+        for item in items {
+            if item.get_str("path") == Some(artifact) {
+                leaf_ok = integrity::verify_merkle_proof(item.canonical().as_bytes(), &proof);
+            }
+        }
+    }
+    Ok(Json::from_entries(vec![
+        ("ok", Json::b(leaf_ok)),
+        ("artifact", Json::s(artifact)),
+        ("verified_against_manifest", Json::b(leaf_ok)),
+        ("proof", proof),
+        ("note", Json::s("Inclusion proof verifies that the artifact leaf is committed by the manifest Merkle root; it does not authenticate the root.")),
+    ]))
+}
+
+/// Assemble a security overview for storage, certificate and core files.
+pub fn overview(project_root: &str, store_root: &str) -> Json {
+    let audit = storage::verify_audit(store_root);
+    let storage_report = storage::storage_report(store_root).unwrap_or_else(|_| Json::object());
+    let certificate = formal::verify_certificate(project_root);
+    let core_path = util::path_join(&util::path_join(&util::path_join(project_root, "core"), "src"), "lib.rt");
+    let (core_present, core_sha) = match std::fs::read(&core_path) {
+        Ok(bytes) => (true, sha256::to_hex(&sha256::sha256(&bytes))),
+        Err(_) => (false, String::new()),
+    };
+    let audit_ok = audit.get_bool("ok").unwrap_or(false);
+    let cert_ok = certificate.get_bool("ok").unwrap_or(false);
+    let storage_ok = storage_report.get("format").is_some();
+    Json::from_entries(vec![
+        ("schema_version", Json::s(SECURITY_SCHEMA)),
+        ("generated_at_utc", Json::s(&time::utc_now())),
+        ("store_root", Json::s(store_root)),
+        ("storage_format", Json::s(storage::STORAGE_FORMAT)),
+        ("sqlite_used", Json::b(false)),
+        ("python_runtime_used", Json::b(false)),
+        ("storage", storage_report),
+        ("audit", audit),
+        ("audit_ok", Json::b(audit_ok)),
+        ("certificate", certificate),
+        ("certificate_ok", Json::b(cert_ok)),
+        ("core_source_present", Json::b(core_present)),
+        ("core_source_sha256", Json::s(&core_sha)),
+        ("trust_boundary", Json::s("Hash chains and manifests detect change relative to stored roots; they are not signatures. OS permissions, user account security and an external trusted root are outside this tool.")),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seal_and_verify_bundle_round_trip() {
+        let base = format!("/tmp/lattice-security-test-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&base);
+        util::ensure_dir(&base).expect("mkdir");
+        std::fs::write(util::path_join(&base, "report.md"), "evidence\n").expect("write");
+        let sealed = seal_bundle(&base, "test bundle", false).expect("seal");
+        assert_eq!(sealed.get_bool("ok"), Some(true));
+        assert_eq!(sealed.get_u64("artifacts_sealed"), Some(1));
+        let verified = verify_bundle(&base);
+        assert_eq!(verified.get_bool("ok"), Some(true));
+        assert!(seal_bundle(&base, "again", false).is_err());
+        assert!(seal_bundle(&base, "again", true).is_ok());
+        let proof = prove_artifact(&base, "report.md").expect("proof");
+        assert_eq!(proof.get_bool("ok"), Some(true));
+        std::fs::write(util::path_join(&base, "report.md"), "tampered\n").expect("tamper");
+        let failed = verify_bundle(&base);
+        assert_eq!(failed.get_bool("ok"), Some(false));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unsafe_artifact_path_is_rejected() {
+        let base = format!("/tmp/lattice-security-path-{}", std::process::id());
+        assert!(prove_artifact(&base, "../escape").is_err());
+    }
+}

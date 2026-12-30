@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+
+//! Top-level command dispatcher and help for the Rattle-only terminal app.
+
+use crate::cli_assurance;
+use crate::cli_common::*;
+use crate::cli_observe;
+use crate::cli_twin;
+use crate::tui;
+
+pub fn print_version() {
+    println!("{} {} (Rattle-only terminal application)", APP_NAME, APP_VERSION);
+    println!("Core: {} | language: Rattle (Rust dialect) | storage: lattice.storage.v4 (JSON files, no SQLite/Python)", CORE_VERSION);
+}
+
+pub fn print_help() {
+    println!("{} {} - Verified Cyber-Physical Intelligence Platform", APP_NAME, APP_VERSION);
+    println!("Rattle-only terminal application. No Python runtime, SQLite database or GUI backend.");
+    println!("");
+    println!("USAGE");
+    println!("  lattice [--help] [--version]");
+    println!("  lattice                       Launch interactive terminal workbench (12 areas)");
+    println!("  lattice dev                   Launch development session with diagnostics banner");
+    println!("  lattice stop                  Stop this project's running session safely");
+    println!("  lattice status [--json]       Show running session status");
+    println!("  lattice doctor [--json]       Validate dependencies, core, Bazel/Rattle, storage, certificate");
+    println!("  lattice demo [options]        Run fresh single-host Hardware Reality vs Digital Twin demo");
+    println!("  lattice test [--full]         Run Rattle test engine via scripts/lattice_test_completo.sh");
+    println!("  lattice <subsystem> ...       Non-interactive subsystem access (see below)");
+    println!("");
+    println!("WORKBENCH AREAS (interactive menu + subcommands)");
+    println!("  1  Overview                  lattice overview [--json]");
+    println!("  2  Hardware Explorer         lattice hardware [--out file.json] [--json]");
+    println!("  3  Live Telemetry            lattice telemetry [--samples N] [--interval-ms N] [--json]");
+    println!("  4  Digital Twin              lattice twin [status|calibrate|simulate|validate|what-if]");
+    println!("  5  Experiment Laboratory     lattice experiments [run|list|show|compare]");
+    println!("  6  Fault Injection Lab       lattice faults [list|simulate]   (SIMULATED ONLY)");
+    println!("  7  Formal Verification       lattice formal [inventory|verify|certificate|core]");
+    println!("  8  Security & Integrity      lattice security [overview|audit|storage|verify|seal|proof|certificate]");
+    println!("  9  Causal Analysis           lattice causal [analyze|correlate|compare|hypothesis|timeline]");
+    println!(" 10  Research Workbench        lattice research [list|add|status]");
+    println!(" 11  Reports & Sessions        lattice reports [list|verify|session|show] | lattice sessions [list|show|create|seal]");
+    println!(" 12  Settings                  lattice settings [show|path|keys|set|reset]");
+    println!("");
+    println!("OTHER SUBSYSTEMS");
+    println!("  lattice workloads [list|run] [--kind K] [--units N] [--seed N] [--intensive]");
+    println!("  lattice workloads run --kind gpu   (explicitly reports unavailable; no synthetic result)");
+    println!("");
+    println!("COMMON OPTIONS");
+    println!("  --json          Machine-readable JSON output where supported");
+    println!("  --session ID    Attach a record to an existing active session (auto-created otherwise)");
+    println!("  LATTICE_DATA_DIR, XDG_DATA_HOME, XDG_CONFIG_HOME, LATTICE_CONFIG_FILE, RATTLE_MODULE");
+    println!("");
+    println!("TRUST BOUNDARIES");
+    println!("  PROVED      Enumerated lattice_core contracts only; no whole-program proof.");
+    println!("  TESTED      Rattle application modules covered by //app:lattice_app_test.");
+    println!("  OBSERVED    Read-only /proc and /sys readings plus measured process timings; kernel truthfulness ASSUMED.");
+    println!("  SIMULATED   Twin predictions and all fault scenarios; no real fault is injected.");
+    println!("  DERIVED     Arithmetic/tolerance checks using verified core primitives.");
+    println!("  UNVERIFIED  General Twin accuracy, physical authenticity, causality and whole-program functional proof.");
+    println!("");
+    println!("Fault Injection Laboratory is simulated-only (host_effects: none). Causal Analysis never");
+    println!("establishes causation. Historical sealed reports under reports/ are preserved byte-for-byte.");
+    println!("");
+    println!("DEMO OPTIONS");
+    println!("  --out-dir DIR | --out DIR     New or empty output directory (default: XDG data demos/)");
+    println!("  --calibration-iterations N    Default 500000");
+    println!("  --target-iterations N         Default 2000000");
+    println!("  --tolerance-ppm N             Default 200000 (declared engineering tolerance)");
+    println!("  --sample-gap-ms N             Default 200");
+    println!("  --json                        Machine-readable summary");
+}
+
+/// Execute one argument vector excluding argv[0]. Returns process exit code.
+pub fn execute(args: &[String]) -> u8 {
+    if args.is_empty() {
+        return tui::run(false);
+    }
+    let command = args[0].as_str();
+    let rest = &args[1..];
+    match command {
+        "help" | "--help" | "-h" => {
+            print_help();
+            EXIT_OK
+        }
+        "version" | "--version" | "-V" => {
+            print_version();
+            EXIT_OK
+        }
+        "tui" | "ui" | "interactive" => {
+            let dev = has_flag(rest, "--dev");
+            tui::run(dev)
+        }
+        "dev" | "--dev" => tui::run(true),
+        "overview" | "dashboard" => cli_observe::cmd_overview(rest),
+        "hardware" | "observe" | "observer" => cli_observe::cmd_hardware(rest),
+        "telemetry" | "live" => cli_observe::cmd_telemetry(rest),
+        "twin" => cli_twin::cmd_twin(rest),
+        "experiments" | "experiment" | "lab" => cli_twin::cmd_experiments(rest),
+        "faults" | "fault" | "fault-injection" => cli_twin::cmd_faults(rest),
+        "formal" | "verification" => cli_assurance::cmd_formal(rest),
+        "security" | "integrity" => cli_assurance::cmd_security(rest),
+        "causal" | "causality" => cli_assurance::cmd_causal(rest),
+        "research" => cli_assurance::cmd_research(rest),
+        "reports" | "report" => cli_assurance::cmd_reports(rest),
+        "sessions" | "session" => cli_assurance::cmd_sessions(rest),
+        "settings" | "config" => cli_assurance::cmd_settings(rest),
+        "workloads" | "workload" => cli_observe::cmd_workloads(rest),
+        "doctor" => cli_observe::cmd_doctor(rest),
+        "demo" => cli_assurance::cmd_demo(rest),
+        other => usage_error(&format!("unknown command '{}'", other)),
+    }
+}
+
+pub fn run_cli() -> u8 {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    execute(&args)
+}

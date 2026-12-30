@@ -1,0 +1,431 @@
+#![dialect(Rust)]
+
+//! Single-host Hardware Reality vs Digital Twin demonstration using the
+//! Rattle application, Rattle-native storage, verified core arithmetic and
+//! SHA-256/Merkle bundle integrity. It writes a new English bundle into a
+//! new or empty output directory; it never touches historical sealed reports.
+
+use crate::formal;
+use crate::integrity;
+use crate::json::{self, Json};
+use crate::observer;
+use crate::report;
+use crate::storage;
+use crate::time;
+use crate::twin;
+use crate::util;
+use crate::workloads;
+
+const CORE_VERSION: &str = "lattice_core/1.0.0";
+const DEMO_MAX_ITERATIONS: u64 = 10_000_000;
+
+fn dir_is_empty(path: &str) -> Result<bool, String> {
+    let entries = match std::fs::read_dir(path) {
+        Ok(value) => value,
+        Err(error) => return Err(format!("cannot list output directory {}: {}", path, error)),
+    };
+    for item in entries {
+        if item.is_ok() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn prepare_output_dir(out_dir: &str) -> Result<(), String> {
+    if util::file_exists(out_dir) {
+        return Err(format!("output path exists and is a file: {}", out_dir));
+    }
+    if util::dir_exists(out_dir) {
+        if !dir_is_empty(out_dir)? {
+            return Err(format!("output directory must be new or empty: {}", out_dir));
+        }
+        return Ok(());
+    }
+    util::ensure_dir(out_dir)
+}
+
+fn opt_u(value: Option<u64>) -> Json {
+    match value {
+        Some(number) => Json::u(number),
+        None => Json::Null,
+    }
+}
+
+fn write_counter_file(path: &str, snapshot: &Option<Json>) -> Result<(), String> {
+    let doc = match snapshot {
+        Some(value) => {
+            let mut item = value.clone();
+            item.put("availability", Json::s("available"));
+            item
+        }
+        None => Json::from_entries(vec![
+            ("schema_version", Json::s("lattice.counter_snapshot.v2")),
+            ("availability", Json::s("unavailable")),
+            ("reason", Json::s("/proc/stat CPU counters could not be read")),
+        ]),
+    };
+    json::save_atomic(path, &doc)
+}
+
+fn strings_to_json(items: &[&str]) -> Json {
+    let mut out: Vec<Json> = Vec::new();
+    for item in items {
+        out.push(Json::s(item));
+    }
+    Json::Arr(out)
+}
+
+/// Run the complete demo bundle generation. Returns the summary document.
+pub fn run_demo(
+    out_dir: Option<&str>,
+    calibration_iterations: u64,
+    target_iterations: u64,
+    tolerance_ppm: u64,
+    sample_gap_ms: u64,
+) -> Result<Json, String> {
+    run_demo_inner(out_dir, calibration_iterations, target_iterations, tolerance_ppm, sample_gap_ms, None)
+}
+
+fn run_demo_inner(
+    out_dir: Option<&str>,
+    calibration_iterations: u64,
+    target_iterations: u64,
+    tolerance_ppm: u64,
+    sample_gap_ms: u64,
+    store_root_override: Option<&str>,
+) -> Result<Json, String> {
+    if calibration_iterations == 0 || calibration_iterations > DEMO_MAX_ITERATIONS {
+        return Err(format!("calibration iterations must be in [1, {}]", DEMO_MAX_ITERATIONS));
+    }
+    if target_iterations == 0 || target_iterations > DEMO_MAX_ITERATIONS {
+        return Err(format!("target iterations must be in [1, {}]", DEMO_MAX_ITERATIONS));
+    }
+    if tolerance_ppm > 1_000_000 {
+        return Err(String::from("tolerance_ppm must be in [0, 1000000]"));
+    }
+    if sample_gap_ms > 10_000 {
+        return Err(String::from("sample_gap_ms must be in [0, 10000]"));
+    }
+    let start_wall = time::monotonic_ns();
+    let generated_at = time::utc_now();
+    let stamp = time::utc_compact();
+    let chosen_dir = match out_dir {
+        Some(path) => String::from(path.trim()),
+        None => util::path_join(&util::path_join(&util::data_root(), "demos"), &format!("demo_{}_{}", stamp, std::process::id())),
+    };
+    if chosen_dir.is_empty() {
+        return Err(String::from("output directory cannot be empty"));
+    }
+    prepare_output_dir(&chosen_dir)?;
+    let project_root = util::project_root();
+    let session_id = storage::new_id("demo");
+
+    // 1. Observe real host state and validate it against the verified core table.
+    let capture = observer::capture(&session_id);
+    let core_validation = observer::validation_summary(&capture);
+    if core_validation.get_bool("ok") != Some(true) {
+        return Err(String::from("capture failed core validation; refusing to continue demo"));
+    }
+    json::save_atomic(&util::path_join(&chosen_dir, "capture_initial.json"), &capture)?;
+    json::save_atomic(&util::path_join(&chosen_dir, "core_validation_initial.v1.json"), &core_validation)?;
+
+    // 2. Calibrate the Twin with a real bounded CPU workload.
+    let calibration_workload = workloads::run_cpu(calibration_iterations, 20261228u64)?;
+    let Some(calibration_cpu_ns) = calibration_workload.get_u64("cpu_time_ns") else {
+        return Err(String::from("calibration workload did not produce process CPU time"));
+    };
+    if calibration_cpu_ns == 0 {
+        return Err(String::from("calibration workload reported zero CPU time"));
+    }
+    json::save_atomic(&util::path_join(&chosen_dir, "workload_calibration.v1.json"), &calibration_workload)?;
+    let points = Json::Arr(vec![Json::from_entries(vec![
+        ("work_units", Json::u(calibration_iterations)),
+        ("cpu_time_ns", Json::u(calibration_cpu_ns)),
+    ])]);
+    let calibration = twin::fit_cpu_calibration(&points)?;
+    let model = twin::build_model(&capture, &calibration, &calibration_workload)?;
+    let model_hash = integrity::hash_document_hex(&model);
+    json::save_atomic(&util::path_join(&chosen_dir, "twin_model.v2.json"), &model)?;
+
+    // 3. Simulate target workload through the verified core.
+    let simulation = twin::simulate(&model, target_iterations)?;
+    json::save_atomic(&util::path_join(&chosen_dir, "twin_simulation.v2.json"), &simulation)?;
+    let predicted_ns = simulation.get_u64("predicted_cpu_time_ns").unwrap_or(0);
+
+    // 4. Execute the separate target workload between real /proc/stat snapshots.
+    if sample_gap_ms > 0 {
+        time::sleep_ms(sample_gap_ms);
+    }
+    let pre_counters = observer::read_cpu_counters();
+    let target_started_at = time::utc_now();
+    let target_workload = workloads::run_cpu(target_iterations, 20261228u64)?;
+    let post_counters = observer::read_cpu_counters();
+    let Some(observed_ns) = target_workload.get_u64("cpu_time_ns") else {
+        return Err(String::from("target workload did not produce process CPU time"));
+    };
+    if observed_ns == 0 {
+        return Err(String::from("target workload reported zero CPU time"));
+    }
+    write_counter_file(&util::path_join(&chosen_dir, "counter_snapshot_pre.v1.json"), &pre_counters)?;
+    write_counter_file(&util::path_join(&chosen_dir, "counter_snapshot_post.v1.json"), &post_counters)?;
+    let counter_bundle = Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.experiment_counters.v1")),
+        ("session_id", Json::s(&session_id)),
+        ("system_id", Json::s(capture.get_str("system_id").unwrap_or("unknown"))),
+        ("description", Json::s("aggregate /proc/stat snapshots immediately before and after the target Rattle workload")),
+        ("snapshots", Json::Arr(vec![
+            match pre_counters.clone() { Some(v) => v, None => Json::Null },
+            match post_counters.clone() { Some(v) => v, None => Json::Null },
+        ])),
+        ("epistemic_class", Json::s("OBSERVED")),
+    ]);
+    json::save_atomic(&util::path_join(&chosen_dir, "experiment_counters.v1.json"), &counter_bundle)?;
+
+    let mut derivation_doc = Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.counter_derivation.v2")),
+        ("status", Json::s("unavailable")),
+        ("reason", Json::s("counter snapshots were unavailable")),
+    ]);
+    if let (Some(before), Some(after)) = (&pre_counters, &post_counters) {
+        match observer::derive_busy_ppm(before, after) {
+            Some(ppm) => {
+                derivation_doc = Json::from_entries(vec![
+                    ("schema_version", Json::s("lattice.counter_derivation.v2")),
+                    ("status", Json::s("derived")),
+                    ("derived_by", Json::s("lattice_core::ratio_ppm over /proc/stat counter deltas")),
+                    ("host_busy_ppm_during_window", Json::u(ppm)),
+                ]);
+            }
+            None => {}
+        }
+    }
+    let experiment_id = storage::new_id("experiment");
+    let experiment = Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.experiment.v1")),
+        ("experiment_id", Json::s(&experiment_id)),
+        ("session_id", Json::s(&session_id)),
+        ("language", Json::s("Rattle (Rust dialect)")),
+        ("objective", Json::s("measure CPU time of a bounded single-thread workload for comparison with the calibrated Digital Twin")),
+        ("created_at_utc", Json::s(&target_started_at)),
+        ("workload", target_workload.clone()),
+        ("calibration_reference", Json::from_entries(vec![
+            ("artifact", Json::s("workload_calibration.v1.json")),
+            ("result_hash", Json::s(&integrity::hash_document_hex(&calibration_workload))),
+        ])),
+        ("experiment_counter_artifact", Json::s("experiment_counters.v1.json")),
+        ("counter_derivation", derivation_doc),
+        ("safety", Json::from_entries(vec![
+            ("risk_class", Json::s("bounded single-thread in-process CPU microbenchmark")),
+            ("max_cpu_iterations_declared", Json::u(if target_iterations > calibration_iterations { target_iterations } else { calibration_iterations })),
+            ("privileged_operations", Json::b(false)),
+            ("fault_injection", Json::b(false)),
+            ("writes_outside_output_directory", Json::b(false)),
+            ("summary", Json::s("bounded deterministic Rattle integer loop; no privilege, device or network operation")),
+        ])),
+        ("epistemic_labels", Json::from_entries(vec![
+            ("workload.cpu_time_ns", Json::s("OBSERVED")),
+            ("workload.wall_time_ns", Json::s("OBSERVED")),
+            ("counter_snapshots", Json::s("OBSERVED")),
+            ("comparison", Json::s("DERIVED")),
+            ("twin_prediction", Json::s("SIMULATED")),
+        ])),
+        ("limitations", strings_to_json(&[
+            "Single target run; no repetitions estimate run-to-run variability.",
+            "Process CPU time covers the in-process loop only.",
+            "The workload is a deterministic Rattle integer LCG, not a representative benchmark of all applications.",
+            "The workload runs with the current user's privileges and can be affected by other host processes.",
+        ])),
+    ]);
+    json::save_atomic(&util::path_join(&chosen_dir, "experiment.v1.json"), &experiment)?;
+
+    // 5. Compare simulation and observation with verified core checks.
+    let validation = twin::validate_simulation(&simulation, observed_ns, tolerance_ppm)?;
+    json::save_atomic(&util::path_join(&chosen_dir, "twin_validation.v2.json"), &validation)?;
+
+    // 6. Copy and check the current verification certificate if present.
+    let certificate_src = formal::certificate_path(&project_root);
+    let mut certificate_copied = false;
+    if util::file_exists(&certificate_src) {
+        match std::fs::read(&certificate_src) {
+            Ok(bytes) => {
+                let dst = util::path_join(&chosen_dir, "verification_certificate.v1.json");
+                match std::fs::write(&dst, bytes.as_slice()) {
+                    Ok(()) => certificate_copied = true,
+                    Err(_) => certificate_copied = false,
+                }
+            }
+            Err(_) => certificate_copied = false,
+        }
+    }
+    let certificate_status = formal::verify_certificate(&project_root);
+    json::save_atomic(&util::path_join(&chosen_dir, "certificate_status.v1.json"), &certificate_status)?;
+    let (cert_contract_functions, cert_ensures_clauses) = match formal::load_certificate(&project_root) {
+        Ok(cert) => (
+            cert.get_u64("core_contract_function_count"),
+            cert.get_u64("core_ensures_clause_count"),
+        ),
+        Err(_) => (None, None),
+    };
+
+    // 7. Render English report from executed data.
+    let elapsed_ms = {
+        let now = time::monotonic_ns();
+        if now >= start_wall { (now - start_wall) / 1_000_000 } else { 0 }
+    };
+    let report_data = Json::from_entries(vec![
+        ("session_id", Json::s(&session_id)),
+        ("system_id", Json::s(capture.get_str("system_id").unwrap_or("unknown"))),
+        ("generated_at_utc", Json::s(&generated_at)),
+        ("core_version", Json::s(CORE_VERSION)),
+        ("tolerance_ppm", Json::u(tolerance_ppm)),
+        ("calibration_iterations", Json::u(calibration_iterations)),
+        ("target_iterations", Json::u(target_iterations)),
+        ("elapsed_ms", Json::u(elapsed_ms)),
+        ("capture", capture.clone()),
+        ("core_validation", core_validation.clone()),
+        ("calibration_workload", calibration_workload.clone()),
+        ("calibration", calibration.clone()),
+        ("model", model.clone()),
+        ("model_hash_sha256", Json::s(&model_hash)),
+        ("simulation", simulation.clone()),
+        ("experiment", experiment.clone()),
+        ("validation", validation.clone()),
+        ("certificate_copied", Json::b(certificate_copied)),
+        ("certificate_ok", certificate_status.get("ok").cloned().unwrap_or(Json::Null)),
+        ("certificate_checked_files", certificate_status.get("checked_files").cloned().unwrap_or(Json::Null)),
+        ("certificate_contract_functions", opt_u(cert_contract_functions)),
+        ("certificate_ensures_clauses", opt_u(cert_ensures_clauses)),
+    ]);
+    let report_markdown = report::render_demo_report(&report_data)?;
+    let report_path = util::path_join(&chosen_dir, "report.md");
+    match std::fs::write(&report_path, report_markdown.as_bytes()) {
+        Ok(()) => {}
+        Err(error) => return Err(format!("cannot write report: {}", error)),
+    }
+
+    // 8. Seal the bundle with a SHA-256/Merkle manifest.
+    let metadata = Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.demo_bundle_metadata.v1")),
+        ("session_id", Json::s(&session_id)),
+        ("generated_at_utc", Json::s(&generated_at)),
+        ("language", Json::s("Rattle (Rust dialect)")),
+        ("core_version", Json::s(CORE_VERSION)),
+        ("demo_scope", Json::s("single-host deterministic CPU workload; not general Digital Twin accuracy")),
+    ]);
+    let manifest = integrity::write_manifest_dir(&chosen_dir, metadata)?;
+    let verification = integrity::verify_manifest_dir(&chosen_dir)?;
+    if verification.get_bool("ok") != Some(true) {
+        return Err(String::from("bundle manifest verification failed after writing"));
+    }
+    let merkle_root = manifest.get("merkle").and_then(|m| m.get_str("root_sha256")).unwrap_or("").to_string();
+
+    // 9. Best-effort structured-file session record (bundle remains valid even if store is read-only).
+    let store_root = match store_root_override {
+        Some(path) => String::from(path),
+        None => storage::default_root(),
+    };
+    let mut store_session_id: Option<String> = None;
+    let mut store_error: Option<String> = None;
+    match storage::init(&store_root) {
+        Ok(_) => {
+            match storage::create_session(
+                &store_root,
+                &format!("Rattle demo {}", stamp),
+                capture.get_str("system_id"),
+                Json::from_entries(vec![
+                    ("source", Json::s("lattice demo")),
+                    ("bundle_directory", Json::s(&chosen_dir)),
+                    ("merkle_root_sha256", Json::s(&merkle_root)),
+                ]),
+            ) {
+                Ok(session) => {
+                    let sid = session.get_str("session_id").unwrap_or("").to_string();
+                    store_session_id = Some(sid.clone());
+                    let mut errors: Vec<String> = Vec::new();
+                    if storage::record_snapshot(&store_root, &sid, &capture).is_err() {
+                        errors.push(String::from("snapshot record failed"));
+                    }
+                    if storage::record_artifact(&store_root, "models", "model", &sid, "Rattle Digital Twin model", &model).is_err() {
+                        errors.push(String::from("model record failed"));
+                    }
+                    if storage::record_artifact(&store_root, "simulations", "simulation", &sid, "Twin simulation", &simulation).is_err() {
+                        errors.push(String::from("simulation record failed"));
+                    }
+                    if storage::record_artifact(&store_root, "experiments", "experiment", &sid, "Demo experiment", &experiment).is_err() {
+                        errors.push(String::from("experiment record failed"));
+                    }
+                    let report_ref = Json::from_entries(vec![
+                        ("title", Json::s("Hardware Reality vs Digital Twin demo report")),
+                        ("format", Json::s("markdown")),
+                        ("path", Json::s(&report_path)),
+                        ("report_hash_sha256", Json::s(&integrity::sha256_bytes_hex(report_markdown.as_bytes()))),
+                        ("merkle_root_sha256", Json::s(&merkle_root)),
+                    ]);
+                    if storage::record_artifact(&store_root, "reports", "report", &sid, "Demo report", &report_ref).is_err() {
+                        errors.push(String::from("report record failed"));
+                    }
+                    if !errors.is_empty() {
+                        store_error = Some(errors.join("; "));
+                    }
+                }
+                Err(error) => store_error = Some(error),
+            }
+        }
+        Err(error) => store_error = Some(error),
+    }
+
+    let mut summary = Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.demo_result.v2")),
+        ("language", Json::s("Rattle (Rust dialect)")),
+        ("core_version", Json::s(CORE_VERSION)),
+        ("out_dir", Json::s(&chosen_dir)),
+        ("session_id", Json::s(&session_id)),
+        ("store_session_id", match store_session_id { Some(id) => Json::s(&id), None => Json::Null }),
+        ("store_error", match store_error { Some(err) => Json::s(&err), None => Json::Null }),
+        ("generated_at_utc", Json::s(&generated_at)),
+        ("calibration_iterations", Json::u(calibration_iterations)),
+        ("target_iterations", Json::u(target_iterations)),
+        ("tolerance_ppm", Json::u(tolerance_ppm)),
+        ("predicted_cpu_time_ns", Json::u(predicted_ns)),
+        ("observed_cpu_time_ns", Json::u(observed_ns)),
+        ("relative_error_ppm", validation.get("relative_error_ppm").cloned().unwrap_or(Json::Null)),
+        ("status", validation.get("status").cloned().unwrap_or(Json::s("UNKNOWN"))),
+        ("merkle_root_sha256", Json::s(&merkle_root)),
+        ("manifest_verified", Json::b(true)),
+        ("certificate_copied", Json::b(certificate_copied)),
+        ("manifest_path", Json::s(&util::path_join(&chosen_dir, integrity::MANIFEST_FILENAME))),
+        ("report_path", Json::s(&report_path)),
+        ("elapsed_ms", Json::u(elapsed_ms)),
+        ("note", Json::s("Single-host demonstration only. New English bundle; historical sealed reports under reports/ are not modified.")),
+    ]);
+    summary.put("certificate_ok", certificate_status.get("ok").cloned().unwrap_or(Json::Null));
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_demo_produces_verified_manifest_and_report() {
+        let base = format!("/tmp/lattice-demo-test-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&base);
+        let store_base = format!("/tmp/lattice-demo-store-test-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&store_base);
+        let summary = run_demo_inner(Some(&base), 100_000, 200_000, 200_000, 0, Some(&store_base)).expect("demo");
+        assert_eq!(summary.get_str("schema_version"), Some("lattice.demo_result.v2"));
+        assert_eq!(summary.get_bool("manifest_verified"), Some(true));
+        assert_eq!(summary.get("merkle_root_sha256").and_then(|v| v.as_str()).map(|s| s.len()), Some(64));
+        assert!(summary.get_u64("predicted_cpu_time_ns").is_some());
+        assert!(summary.get_u64("observed_cpu_time_ns").is_some());
+        let report_path = util::path_join(&base, "report.md");
+        assert!(util::file_exists(&report_path));
+        let verify = integrity::verify_manifest_dir(&base).expect("verify");
+        assert_eq!(verify.get_bool("ok"), Some(true));
+        // Second run into the same non-empty directory must be refused.
+        assert!(run_demo_inner(Some(&base), 100_000, 200_000, 200_000, 0, Some(&store_base)).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&store_base);
+    }
+}

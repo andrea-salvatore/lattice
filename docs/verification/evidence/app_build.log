@@ -1,0 +1,28 @@
+COMMAND: CCACHE_DISABLE=1 bazel build //app:lattice_rattle --override_module=rattle=<RATTLE_MODULE> --action_env=CCACHE_DISABLE=1 --color=no
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //app:lattice_rattle (0 packages loaded, 0 targets configured)
+Analyzing: target //app:lattice_rattle (0 packages loaded, 0 targets configured)
+
+INFO: Analyzed target //app:lattice_rattle (0 packages loaded, 5 targets configured).
+[63 / 71] Checking the contracts of //app:lattice_app; 1s linux-sandbox
+[64 / 71] Checking the theorem of //app:lattice_rattle.tests; 0s linux-sandbox ... (2 actions running)
+[65 / 71] Checking the theorem of //app:lattice_rattle; 1s linux-sandbox ... (2 actions running)
+[66 / 71] Checking the theorem of //app:lattice_app; 3s linux-sandbox
+[66 / 71] Checking the theorem of //app:lattice_app; 14s linux-sandbox
+[67 / 71] [Prepa] Checking the typing of //app:lattice_app
+[67 / 71] Checking the typing of //app:lattice_app; 1s linux-sandbox
+[68 / 71] [Prepa] Checking the verdict of //app:lattice_rattle
+[68 / 71] Checking the verdict of //app:lattice_rattle; 1s linux-sandbox
+[68 / 71] Checking the verdict of //app:lattice_rattle; 10s linux-sandbox
+[69 / 71] [Prepa] RattlePublish app/lattice_rattle
+INFO: Found 1 target...
+Target //app:lattice_rattle up-to-date:
+  bazel-bin/app/lattice_rattle
+INFO: Elapsed time: 58.413s, Critical Path: 58.09s
+INFO: 12 processes: 9 action cache hit, 2 internal, 10 linux-sandbox.
+INFO: Build completed successfully, 12 total actions
+
+ELAPSED_SECONDS=59.849
+EXIT=0

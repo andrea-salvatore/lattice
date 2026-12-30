@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LATTICE Workload Result v1 (legacy format contract)",
+  "description": "Legacy v1 format contract for the deterministic integer_lcg workload result. Current Rattle-only code emits lattice.workload_result.v2; this schema is retained for historical document compatibility and contains no Python runtime fields.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "workload",
+    "iterations",
+    "checksum",
+    "warmup_iterations_excluded",
+    "warmup_checksum",
+    "cpu_time_ns",
+    "wall_time_ns",
+    "cpu_time_clock",
+    "wall_time_clock",
+    "process",
+    "epistemic_class",
+    "note"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "lattice.workload_result.v1"
+    },
+    "workload": {
+      "type": "object",
+      "required": [
+        "name",
+        "version"
+      ],
+      "properties": {
+        "name": {
+          "const": "integer_lcg"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string"
+        },
+        "implementation_hash_note": {
+          "type": "string"
+        }
+      }
+    },
+    "iterations": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 50000000
+    },
+    "checksum": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "warmup_iterations_excluded": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "warmup_checksum": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "cpu_time_ns": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "wall_time_ns": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "cpu_time_clock": {
+      "type": "string",
+      "minLength": 1
+    },
+    "wall_time_clock": {
+      "type": "string",
+      "minLength": 1
+    },
+    "process": {
+      "type": "object",
+      "required": [
+        "language",
+        "implementation",
+        "platform",
+        "machine"
+      ],
+      "properties": {
+        "language": {
+          "type": "string",
+          "minLength": 1
+        },
+        "implementation": {
+          "type": "string"
+        },
+        "platform": {
+          "type": "string"
+        },
+        "machine": {
+          "type": "string"
+        }
+      }
+    },
+    "epistemic_class": {
+      "const": "OBSERVED"
+    },
+    "note": {
+      "type": "string"
+    }
+  }
+}

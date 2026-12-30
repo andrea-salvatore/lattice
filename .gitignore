@@ -1,0 +1,177 @@
+# LATTICE .gitignore
+# Repository source, schemas, build definitions and lockfiles (including
+# MODULE.bazel.lock) are kept. Generated outputs, local runtime state and
+# credentials are excluded. `.gitkeep` placeholders for intentionally empty
+# local directories are preserved below, except root reports/ which is
+# deliberately excluded from publication in full.
+
+# --- Historical/runtime reports (excluded from publication) -----------------
+# Root reports/ contains sealed historical demo bundles with machine-specific
+# information (hostnames, paths, identifiers) and local runtime outputs. Keep
+# it local and never publish it. The leading slash anchors this rule to the
+# repository root only; unrelated nested source directories are not ignored.
+/reports/
+
+# --- Credentials, secrets and environment files (targeted patterns) --------
+.env
+.env.*
+!.env.example
+!.env.template
+!.env.sample
+.envrc
+.direnv/
+.netrc
+.pypirc
+.npmrc
+.git-credentials
+.aws/
+.ssh/
+.gnupg/
+.kube/
+.azure/
+.config/gcloud/
+.config/gh/hosts.yml
+.vault-token
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+id_ecdsa
+id_ecdsa.*
+id_dsa
+id_dsa.*
+# Private keys/certificates only; public certificates and fixtures are not ignored broadly.
+*.private.pem
+*.secret
+secrets.json
+secrets.yaml
+secrets.yml
+credentials.json
+service-account*.json
+auth.json
+*.token
+.docker/config.json
+
+# --- Infrastructure state ---------------------------------------------------
+.terraform/
+*.tfstate
+*.tfstate.*
+
+# --- Local / machine-specific configuration --------------------------------
+.bazelrc.local
+.bazelrc.user
+config.local.json
+config.local.*
+*.local.json
+*.local.toml
+*.local.yaml
+*.local.yml
+/local/
+.local/
+.lattice/
+runtime/
+
+# --- Bazel generated symlinks and outputs ----------------------------------
+bazel-*
+# MODULE.bazel.lock is a preserved lockfile and is intentionally not ignored.
+
+# --- Local captures, runtime data, logs and diagnostics --------------------
+/artifacts/*
+!/artifacts/.gitkeep
+/data/*
+!/data/.gitkeep
+/captures/
+/snapshots/
+/telemetry/
+/diagnostics/
+/results/
+/experiment-results/
+/demos/
+/workbench/
+/backups/
+/local-output/
+/demo_*/
+/capture*.json
+/snapshot*.json
+*.diag
+*.pid
+*.log
+*.log.*
+/logs/
+**/logs/
+# Verification evidence logs under docs/verification/evidence/ are preserved
+# (inventories and the certificate are not ignored by any rule). Root reports/
+# is excluded above and must never be tracked or published.
+!/docs/verification/evidence/*.log
+
+# --- Generated binaries and build products ---------------------------------
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.rtb
+*.rts
+*.rto
+*.rti
+*.rtc
+*.rtg
+/build/
+/dist/
+/target/
+*.profraw
+*.profdata
+*.dmp
+*.core
+# Local database artifacts (LATTICE 0.3.0 has no SQLite backend).
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# --- External Python packaging/environment artifacts -----------------------
+# Python is not part of the LATTICE application; these patterns only prevent
+# accidental publication of local virtualenvs, bytecode caches or packaging
+# artifacts. Legitimate .py source files are not ignored broadly.
+.venv*/
+ENV/
+__pypackages__/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+pip-wheel-metadata/
+*.whl
+*.egg
+
+# --- Editor, OS and backup files -------------------------------------------
+.vscode/
+.idea/
+.fleet/
+.helix/
+.zed/
+.history/
+*.swp
+*.swo
+*.tmp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+*.bak
+*.bak-*
+*.orig
+*.rej

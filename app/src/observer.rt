@@ -1,0 +1,891 @@
+#![dialect(Rust)]
+
+//! Read-only Linux physical observer. Reads /proc, /sys and /etc/os-release
+//! without privileges, writes, network access or subprocess execution.
+//! Raw hostnames and MAC addresses are intentionally not collected.
+
+use crate::integrity::sha256_bytes_hex;
+use crate::json::Json;
+use crate::time;
+use crate::util;
+use lattice_core::MetricKind;
+
+#[derive(Clone, Debug)]
+pub struct MetricValue {
+    pub metric: String,
+    pub kind_code: u8,
+    pub unit_code: u8,
+    pub value: Option<u64>,
+    pub availability: String,
+    pub quality: String,
+    pub epistemic: String,
+    pub bound: u64,
+    pub validation_status: String,
+    pub note: String,
+}
+
+pub fn format_decimal_ppm(ppm: u64) -> String {
+    format!("{}.{:02}%", ppm / 10_000, (ppm / 100) % 100)
+}
+
+fn os_pretty_name() -> String {
+    match std::fs::read_to_string("/etc/os-release") {
+        Ok(text) => {
+            for line in text.lines() {
+                if line.starts_with("PRETTY_NAME=") {
+                    let value = line.trim_start_matches("PRETTY_NAME=").trim();
+                    return String::from(value.trim_matches('"'));
+                }
+            }
+            String::from("Linux")
+        }
+        Err(_) => String::from("Linux"),
+    }
+}
+
+fn system_identity() -> (String, String) {
+    let hostname = util::read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| String::from("unknown"));
+    let machine = util::read_trim("/etc/machine-id").unwrap_or_else(|| String::from("unavailable"));
+    let combined = format!("{}|{}", hostname, machine);
+    let id = sha256_bytes_hex(combined.as_bytes());
+    let short = id[0..32].to_string();
+    (String::from("redacted (privacy policy)"), short)
+}
+
+fn parse_cpu_list(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut count: u64 = 0;
+    for part in trimmed.split(',') {
+        let mut bounds = part.split('-');
+        let first = util::parse_u64(bounds.next()?)?;
+        match bounds.next() {
+            Some(last_text) => {
+                let last = util::parse_u64(last_text)?;
+                if last < first {
+                    return None;
+                }
+                count = count.saturating_add(last - first + 1);
+            }
+            None => count = count.saturating_add(1),
+        }
+    }
+    Some(count)
+}
+
+fn cpuinfo_details() -> (String, u64, Option<u64>) {
+    let text = match std::fs::read_to_string("/proc/cpuinfo") {
+        Ok(value) => value,
+        Err(_) => return (String::from("unavailable"), 0, None),
+    };
+    let mut model = String::from("unavailable");
+    let mut logical: u64 = 0;
+    let mut mhz_sum: u64 = 0;
+    let mut mhz_count: u64 = 0;
+    for line in text.lines() {
+        if line.starts_with("processor") {
+            logical += 1;
+        } else if line.starts_with("model name") || line.starts_with("Hardware") || line.starts_with("Model") {
+            if model == "unavailable" {
+                let mut parts = line.split(':');
+                let _ = parts.next();
+                if let Some(value) = parts.next() {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        model = String::from(trimmed);
+                    }
+                }
+            }
+        } else if line.starts_with("cpu MHz") {
+            let mut parts = line.split(':');
+            let _ = parts.next();
+            if let Some(value) = parts.next() {
+                let trimmed = value.trim();
+                let mut number = 0u64;
+                let mut valid = false;
+                for ch in trimmed.chars() {
+                    if ch.is_ascii_digit() {
+                        number = number.saturating_mul(10).saturating_add((ch as u64) - (b'0' as u64));
+                        valid = true;
+                    } else if ch == '.' {
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                if valid {
+                    mhz_sum = mhz_sum.saturating_add(number);
+                    mhz_count += 1;
+                }
+            }
+        }
+    }
+    let mhz = if mhz_count > 0 { Some((mhz_sum / mhz_count).saturating_mul(1000)) } else { None };
+    (model, logical, mhz)
+}
+
+fn frequency_khz(logical: u64, cpuinfo_mhz_khz: Option<u64>) -> (Option<u64>, Option<u64>) {
+    let mut sum: u64 = 0;
+    let mut count: u64 = 0;
+    if logical > 0 && logical <= 4096 {
+        for index in 0..logical {
+            let path = format!("/sys/devices/system/cpu/cpu{}/cpufreq/scaling_cur_freq", index);
+            if let Some(value) = util::read_trim(&path).and_then(|text| util::parse_u64(&text)) {
+                if value > 0 && value <= 10_000_000 {
+                    sum = sum.saturating_add(value);
+                    count += 1;
+                }
+            }
+        }
+    }
+    let current = if count > 0 {
+        Some(sum / count)
+    } else {
+        cpuinfo_mhz_khz
+    };
+    let max_paths = [
+        "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq",
+        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq",
+    ];
+    let mut max = None;
+    for path in max_paths {
+        if let Some(value) = util::read_trim(path).and_then(|text| util::parse_u64(&text)) {
+            if value > 0 && value <= 10_000_000 {
+                max = Some(value);
+                break;
+            }
+        }
+    }
+    (current, max)
+}
+
+fn meminfo_values() -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+    let text = match std::fs::read_to_string("/proc/meminfo") {
+        Ok(value) => value,
+        Err(_) => return (None, None, None, None, None),
+    };
+    let mut total = None;
+    let mut available = None;
+    let mut free = None;
+    let mut swap_total = None;
+    let mut swap_free = None;
+    for line in text.lines() {
+        let mut parts = line.split(':');
+        let key = parts.next().unwrap_or("");
+        let rest = parts.next().unwrap_or("");
+        let mut words = rest.split_whitespace();
+        let value = match words.next().and_then(|word| util::parse_u64(word)) {
+            Some(number) => number,
+            None => continue,
+        };
+        match key {
+            "MemTotal" => total = Some(value),
+            "MemAvailable" => available = Some(value),
+            "MemFree" => free = Some(value),
+            "SwapTotal" => swap_total = Some(value),
+            "SwapFree" => swap_free = Some(value),
+            _ => {}
+        }
+    }
+    let available_effective = match available {
+        Some(value) => Some(value),
+        None => free,
+    };
+    (total, available_effective, free, swap_total, swap_free)
+}
+
+fn parse_cache_bytes(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let last = bytes[bytes.len() - 1];
+    let (number_text, multiplier) = match last {
+        b'K' | b'k' => (&trimmed[0..trimmed.len() - 1], 1024u64),
+        b'M' | b'm' => (&trimmed[0..trimmed.len() - 1], 1024u64 * 1024u64),
+        b'G' | b'g' => (&trimmed[0..trimmed.len() - 1], 1024u64 * 1024u64 * 1024u64),
+        _ => (trimmed, 1u64),
+    };
+    util::parse_u64(number_text).map(|value| value.saturating_mul(multiplier))
+}
+
+fn cache_inventory() -> Vec<Json> {
+    let mut result: Vec<Json> = Vec::new();
+    let base = "/sys/devices/system/cpu/cpu0/cache";
+    let Ok(entries) = std::fs::read_dir(base) else { return result; };
+    let mut names: Vec<String> = Vec::new();
+    for item in entries {
+        let Ok(entry) = item else { continue; };
+        if let Ok(name) = entry.file_name().into_string() {
+            if name.starts_with("index") {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    for name in names {
+        let dir = util::path_join(base, &name);
+        let level = util::read_trim(&util::path_join(&dir, "level")).unwrap_or_else(|| String::from("unknown"));
+        let kind = util::read_trim(&util::path_join(&dir, "type")).unwrap_or_else(|| String::from("unknown"));
+        let size = util::read_trim(&util::path_join(&dir, "size")).and_then(|text| parse_cache_bytes(&text));
+        let mut item = Json::from_entries(vec![("level", Json::s(&level)), ("type", Json::s(&kind))]);
+        match size {
+            Some(value) => {
+                item.put("bytes", Json::u(value));
+                item.put("availability", Json::s("available"));
+            }
+            None => {
+                item.put("availability", Json::s("unavailable"));
+            }
+        }
+        result.push(item);
+    }
+    result
+}
+
+fn thermal_max_milli_c() -> Option<u64> {
+    let base = "/sys/class/thermal";
+    let Ok(entries) = std::fs::read_dir(base) else { return None; };
+    let mut maximum: Option<u64> = None;
+    let mut count: u64 = 0;
+    for item in entries {
+        let Ok(entry) = item else { continue; };
+        let Ok(name) = entry.file_name().into_string() else { continue; };
+        if !name.starts_with("thermal_zone") {
+            continue;
+        }
+        let path = util::path_join(&util::path_join(base, &name), "temp");
+        if let Some(value) = util::read_trim(&path).and_then(|text| text.parse::<i64>().ok()) {
+            if value > 0 && value <= 200_000 {
+                let candidate = value as u64;
+                maximum = match maximum {
+                    Some(existing) => Some(if candidate > existing { candidate } else { existing }),
+                    None => Some(candidate),
+                };
+                count += 1;
+            }
+        }
+    }
+    if count == 0 { None } else { maximum }
+}
+
+fn storage_inventory() -> (Option<u64>, Vec<String>, Option<u64>, String, u64) {
+    let mut total_bytes: u64 = 0;
+    let mut devices: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/block") {
+        for item in entries {
+            let Ok(entry) = item else { continue; };
+            let Ok(name) = entry.file_name().into_string() else { continue; };
+            if name.starts_with("loop") || name.starts_with("ram") || name.starts_with("zram") {
+                continue;
+            }
+            let sectors_path = format!("/sys/block/{}/size", name);
+            if let Some(sectors) = util::read_trim(&sectors_path).and_then(|text| util::parse_u64(&text)) {
+                if sectors > 0 {
+                    total_bytes = total_bytes.saturating_add(sectors.saturating_mul(512));
+                    devices.push(name);
+                }
+            }
+        }
+    }
+    let mut mounts: u64 = 0;
+    let mut root_fs = String::from("unavailable");
+    if let Ok(text) = std::fs::read_to_string("/proc/mounts") {
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 {
+                mounts += 1;
+                if parts[1] == "/" {
+                    root_fs = String::from(parts[0]);
+                }
+            }
+        }
+    }
+    let total = if devices.is_empty() { None } else { Some(total_bytes) };
+    (total, devices, Some(mounts), root_fs, mounts)
+}
+
+fn network_inventory() -> (u64, Vec<Json>) {
+    let mut interfaces: Vec<Json> = Vec::new();
+    let mut total_count: u64 = 0;
+    if let Ok(text) = std::fs::read_to_string("/proc/net/dev") {
+        for line in text.lines() {
+            if !line.contains(':') {
+                continue;
+            }
+            let mut parts = line.split(':');
+            let name = parts.next().unwrap_or("").trim();
+            let rest = parts.next().unwrap_or("");
+            if name.is_empty() || name == "Inter-|" || name == "face" {
+                continue;
+            }
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            let rx = fields.get(0).and_then(|v| util::parse_u64(v));
+            let tx = fields.get(8).and_then(|v| util::parse_u64(v));
+            let bytes = match (rx, tx) {
+                (Some(a), Some(b)) => Some(Json::u(a.saturating_add(b))),
+                (Some(a), None) => Some(Json::u(a)),
+                (None, Some(b)) => Some(Json::u(b)),
+                _ => None,
+            };
+            let mut item = Json::from_entries(vec![
+                ("name", Json::s(name)),
+                ("mac_address", Json::s("not_collected")),
+            ]);
+            match bytes {
+                Some(value) => item.put("total_bytes", value),
+                None => item.put("total_bytes", Json::Null),
+            }
+            interfaces.push(item);
+            total_count += 1;
+        }
+    }
+    (total_count, interfaces)
+}
+
+fn process_count() -> Option<u64> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let mut count: u64 = 0;
+    for item in entries {
+        let Ok(entry) = item else { continue; };
+        let Ok(name) = entry.file_name().into_string() else { continue; };
+        if !name.is_empty() && name.chars().all(|ch| ch.is_ascii_digit()) {
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+fn privileges() -> (Option<u64>, bool) {
+    if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
+        for line in text.lines() {
+            if line.starts_with("Uid:") {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                if fields.len() >= 3 {
+                    if let Some(euid) = util::parse_u64(fields[2]) {
+                        return (Some(euid), euid == 0);
+                    }
+                }
+            }
+        }
+    }
+    (None, false)
+}
+
+fn gpu_inventory() -> Json {
+    let mut cards: Vec<Json> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        for item in entries {
+            let Ok(entry) = item else { continue; };
+            let Ok(name) = entry.file_name().into_string() else { continue; };
+            if !name.starts_with("card") || name.contains('-') {
+                continue;
+            }
+            let base = util::path_join("/sys/class/drm", &name);
+            let device = util::path_join(&base, "device");
+            let vendor = util::read_trim(&util::path_join(&device, "vendor"));
+            let device_id = util::read_trim(&util::path_join(&device, "device"));
+            let mut card = Json::from_entries(vec![("name", Json::s(&name)), ("telemetry", Json::s("unavailable"))]);
+            if let Some(value) = vendor {
+                card.put("vendor_id", Json::s(&value));
+            }
+            if let Some(value) = device_id {
+                card.put("device_id", Json::s(&value));
+            }
+            cards.push(card);
+        }
+    }
+    let available = !cards.is_empty();
+    Json::from_entries(vec![
+        ("cards", Json::Arr(cards)),
+        ("gpu_telemetry", Json::s(if available { "unavailable: sysfs discovery only; no external driver or nvidia-smi process is invoked by the Rattle application" } else { "unavailable: no DRM card discovered" })),
+        ("epistemic", Json::s("OBSERVED_DISCOVERY_ONLY")),
+    ])
+}
+
+fn power_inventory() -> Json {
+    let mut batteries: Vec<Json> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
+        for item in entries {
+            let Ok(entry) = item else { continue; };
+            let Ok(name) = entry.file_name().into_string() else { continue; };
+            let base = util::path_join("/sys/class/power_supply", &name);
+            let kind = util::read_trim(&util::path_join(&base, "type")).unwrap_or_default();
+            if kind == "Battery" {
+                let capacity = util::read_trim(&util::path_join(&base, "capacity")).and_then(|v| util::parse_u64(&v));
+                let status = util::read_trim(&util::path_join(&base, "status")).unwrap_or_else(|| String::from("unknown"));
+                let mut item = Json::from_entries(vec![("name", Json::s(&name)), ("status", Json::s(&status))]);
+                match capacity {
+                    Some(value) => item.put("capacity_percent", Json::u(value)),
+                    None => item.put("capacity_percent", Json::Null),
+                }
+                batteries.push(item);
+            }
+        }
+    }
+    let available = if batteries.is_empty() { "unavailable" } else { "available" };
+    Json::from_entries(vec![
+        ("batteries", Json::Arr(batteries)),
+        ("availability", Json::s(available)),
+    ])
+}
+
+/// Read aggregate CPU counters from the first line of /proc/stat.
+pub fn read_cpu_counters() -> Option<Json> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    for line in text.lines() {
+        if !line.starts_with("cpu ") && line != "cpu" {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 5 {
+            return None;
+        }
+        let user = util::parse_u64(fields[1])?;
+        let nice = util::parse_u64(fields[2])?;
+        let system = util::parse_u64(fields[3])?;
+        let idle = util::parse_u64(fields[4])?;
+        let iowait = fields.get(5).and_then(|v| util::parse_u64(v)).unwrap_or(0);
+        let irq = fields.get(6).and_then(|v| util::parse_u64(v)).unwrap_or(0);
+        let softirq = fields.get(7).and_then(|v| util::parse_u64(v)).unwrap_or(0);
+        let steal = fields.get(8).and_then(|v| util::parse_u64(v)).unwrap_or(0);
+        let busy = user.saturating_add(nice).saturating_add(system).saturating_add(irq).saturating_add(softirq).saturating_add(steal);
+        let idle_all = idle.saturating_add(iowait);
+        let total = busy.saturating_add(idle_all);
+        return Some(Json::from_entries(vec![
+            ("schema_version", Json::s("lattice.cpu_counters.v1")),
+            ("captured_at_utc", Json::s(&time::utc_now())),
+            ("monotonic_ns", Json::u(time::monotonic_ns())),
+            ("busy_jiffies", Json::u(busy)),
+            ("idle_jiffies", Json::u(idle_all)),
+            ("total_jiffies", Json::u(total)),
+            ("note", Json::s("aggregate first line of /proc/stat; iowait grouped with idle; guest not double-counted")),
+        ]));
+    }
+    None
+}
+
+/// Derive CPU busy ppm over an interval using the verified core ratio primitive.
+pub fn derive_busy_ppm(previous: &Json, current: &Json) -> Option<u64> {
+    let prev_busy = previous.get_u64("busy_jiffies")?;
+    let prev_total = previous.get_u64("total_jiffies")?;
+    let cur_busy = current.get_u64("busy_jiffies")?;
+    let cur_total = current.get_u64("total_jiffies")?;
+    if cur_total <= prev_total || cur_busy < prev_busy {
+        return None;
+    }
+    let delta_total = cur_total - prev_total;
+    let delta_busy_raw = cur_busy - prev_busy;
+    let delta_busy = if delta_busy_raw > delta_total { delta_total } else { delta_busy_raw };
+    if delta_total == 0 || delta_total > 1_000_000_000_000 {
+        return None;
+    }
+    Some(lattice_core::ratio_ppm(delta_busy, delta_total) as u64)
+}
+
+fn make_metric(
+    metric: &str,
+    kind_code: u8,
+    value: Option<u64>,
+    quality: &str,
+    epistemic: &str,
+    note: &str,
+) -> MetricValue {
+    let kind = MetricKind::from_code(kind_code);
+    let (unit_code, bound) = match kind {
+        Some(spec) => (spec.unit().code(), spec.max_plausible()),
+        None => (255u8, 0u64),
+    };
+    match value {
+        Some(number) => {
+            let accepted = match kind {
+                Some(spec) => spec.validate(number),
+                None => false,
+            };
+            MetricValue {
+                metric: String::from(metric),
+                kind_code,
+                unit_code,
+                value: Some(number),
+                availability: String::from("available"),
+                quality: String::from(quality),
+                epistemic: String::from(epistemic),
+                bound,
+                validation_status: String::from(if accepted { "ACCEPTED_WITHIN_BOUNDS" } else { "OUT_OF_BOUNDS" }),
+                note: String::from(note),
+            }
+        }
+        None => MetricValue {
+            metric: String::from(metric),
+            kind_code,
+            unit_code,
+            value: None,
+            availability: String::from("unavailable"),
+            quality: String::from(quality),
+            epistemic: String::from(epistemic),
+            bound,
+            validation_status: String::from("NOT_VALIDATED_UNAVAILABLE"),
+            note: String::from(note),
+        },
+    }
+}
+
+fn unit_name(code: u8) -> &'static str {
+    match code {
+        0 => "count",
+        1 => "kHz",
+        2 => "milliC",
+        3 => "KiB",
+        4 => "ppm",
+        5 => "milliLoad",
+        6 => "seconds",
+        _ => "unknown",
+    }
+}
+
+pub fn metric_to_json(value: &MetricValue) -> Json {
+    let mut item = Json::from_entries(vec![
+        ("metric", Json::s(&value.metric)),
+        ("kind_code", Json::u(value.kind_code as u64)),
+        ("unit_code", Json::u(value.unit_code as u64)),
+        ("unit", Json::s(unit_name(value.unit_code))),
+        ("availability", Json::s(&value.availability)),
+        ("quality", Json::s(&value.quality)),
+        ("epistemic", Json::s(&value.epistemic)),
+        ("validation_bound", Json::u(value.bound)),
+        ("validation_status", Json::s(&value.validation_status)),
+        ("note", Json::s(&value.note)),
+    ]);
+    match value.value {
+        Some(number) => item.put("value", Json::u(number)),
+        None => item.put("value", Json::Null),
+    }
+    item
+}
+
+/// Capture a complete read-only host snapshot.
+pub fn capture(session_id: &str) -> Json {
+    let captured_at = time::utc_now();
+    let (hostname_policy, system_id) = system_identity();
+    let os_name = os_pretty_name();
+    let kernel = util::read_trim("/proc/sys/kernel/osrelease").unwrap_or_else(|| String::from("unavailable"));
+    let arch = String::from(std::env::consts::ARCH);
+    let (cpu_model, logical_from_cpuinfo, mhz_khz) = cpuinfo_details();
+    let online = util::read_trim("/sys/devices/system/cpu/online").and_then(|text| parse_cpu_list(&text));
+    let logical = if logical_from_cpuinfo > 0 { logical_from_cpuinfo } else { online.unwrap_or(0) };
+    let (cur_khz, max_khz) = frequency_khz(logical, mhz_khz);
+    let (mem_total, mem_available, mem_free, swap_total, swap_free) = meminfo_values();
+    let mem_used = match (mem_total, mem_available) {
+        (Some(total), Some(available)) if available <= total && total <= 1_099_511_627_776 => {
+            Some(lattice_core::memory_used_kib(total, available))
+        }
+        _ => None,
+    };
+    let temp = thermal_max_milli_c();
+    let load1 = std::fs::read_to_string("/proc/loadavg").ok().and_then(|text| {
+        let first = text.split_whitespace().next().unwrap_or("");
+        util::parse_milli(first)
+    });
+    let uptime = std::fs::read_to_string("/proc/uptime").ok().and_then(|text| {
+        let first = text.split_whitespace().next().unwrap_or("");
+        util::parse_nano_fraction(first).map(|nanos| nanos / 1_000_000_000)
+    });
+    let counters = read_cpu_counters();
+    let busy_since_boot = counters.as_ref().and_then(|stat| {
+        let busy = stat.get_u64("busy_jiffies")?;
+        let total = stat.get_u64("total_jiffies")?;
+        if total > 0 && busy <= total && total <= 1_000_000_000_000 {
+            Some(lattice_core::ratio_ppm(busy, total) as u64)
+        } else {
+            None
+        }
+    });
+    let (storage_total, storage_devices, mount_count_opt, root_fs, mounts_raw) = storage_inventory();
+    let (interface_count, interfaces) = network_inventory();
+    let processes = process_count();
+    let (euid, is_root) = privileges();
+    let cache = cache_inventory();
+    let gpu = gpu_inventory();
+    let power = power_inventory();
+    let logical_metric = if logical > 0 { Some(logical) } else { None };
+    let online_metric = online.or_else(|| if logical > 0 { Some(logical) } else { None });
+    let online_ok = match (online_metric, logical_metric) {
+        (Some(on), Some(all)) => on <= all,
+        _ => true,
+    };
+    let available_ok = match (mem_available, mem_total) {
+        (Some(av), Some(total)) => av <= total,
+        _ => true,
+    };
+    let freq_ok = match (cur_khz, max_khz) {
+        (Some(cur), Some(max)) => cur <= max,
+        _ => true,
+    };
+
+    let metrics: Vec<MetricValue> = vec![
+        make_metric("cpu.logical_count", 0, logical_metric, "kernel_reported", "OBSERVED", "/proc/cpuinfo processor count with /sys online fallback"),
+        make_metric("cpu.online_count", 1, online_metric, "kernel_reported", "OBSERVED", "/sys/devices/system/cpu/online"),
+        make_metric("cpu.frequency_current_khz", 2, cur_khz, "adapter_mean", "OBSERVED", "mean cpufreq scaling_cur_freq or cpuinfo MHz"),
+        make_metric("cpu.frequency_max_khz", 3, max_khz, "adapter_max", "OBSERVED", "cpu0 cpufreq maximum"),
+        make_metric("thermal.max_temp_milli_c", 4, temp, "adapter_max", "OBSERVED", "maximum thermal_zone temp; absent if no zone"),
+        make_metric("memory.total_kib", 5, mem_total, "kernel_reported", "OBSERVED", "/proc/meminfo MemTotal"),
+        make_metric("memory.available_kib", 6, mem_available, "kernel_reported", "OBSERVED", "/proc/meminfo MemAvailable with MemFree fallback"),
+        make_metric("memory.used_kib", 7, mem_used, "derived_core", "DERIVED", "verified core memory_used_kib(total, available)"),
+        make_metric("cpu.busy_since_boot_ppm", 8, busy_since_boot, "derived_core", "DERIVED", "verified core ratio_ppm over /proc/stat since boot"),
+        make_metric("system.load1_milli", 9, load1, "kernel_reported", "OBSERVED", "/proc/loadavg first field"),
+        make_metric("system.uptime_seconds", 10, uptime, "kernel_reported", "OBSERVED", "/proc/uptime"),
+    ];
+
+    let mut observations: Vec<Json> = Vec::new();
+    for item in &metrics {
+        observations.push(metric_to_json(item));
+    }
+
+    let relations = Json::from_entries(vec![
+        ("online_le_logical", Json::b(online_ok)),
+        ("available_le_total", Json::b(available_ok)),
+        ("current_freq_le_max_freq", Json::b(freq_ok)),
+    ]);
+
+    let mut memory = Json::from_entries(vec![
+        ("total_kib", opt_u(mem_total)),
+        ("available_kib", opt_u(mem_available)),
+        ("free_kib", opt_u(mem_free)),
+        ("used_kib_derived", opt_u(mem_used)),
+        ("swap_total_kib", opt_u(swap_total)),
+        ("swap_free_kib", opt_u(swap_free)),
+        ("epistemic", Json::s("OBSERVED; used_kib is DERIVED by the verified core")),
+    ]);
+    memory.put("availability", Json::s(if mem_total.is_some() { "available" } else { "unavailable" }));
+
+    let cpu = Json::from_entries(vec![
+        ("model", Json::s(&cpu_model)),
+        ("logical_count", opt_u(logical_metric)),
+        ("online_count", opt_u(online_metric)),
+        ("frequency_current_khz", opt_u(cur_khz)),
+        ("frequency_max_khz", opt_u(max_khz)),
+        ("cache", Json::Arr(cache)),
+        ("epistemic", Json::s("OBSERVED")),
+    ]);
+    let thermal = Json::from_entries(vec![
+        ("max_temp_milli_c", opt_u(temp)),
+        ("zones_available", Json::b(temp.is_some())),
+        ("epistemic", Json::s("OBSERVED; missing sensors remain unavailable")),
+    ]);
+    let storage = Json::from_entries(vec![
+        ("block_device_total_bytes", opt_u(storage_total)),
+        ("block_devices", Json::Arr(storage_devices.iter().map(|name| Json::s(name)).collect())),
+        ("mount_count", opt_u(mount_count_opt)),
+        ("root_filesystem", Json::s(&root_fs)),
+        ("epistemic", Json::s("OBSERVED; serial numbers not collected")),
+    ]);
+    let network = Json::from_entries(vec![
+        ("interface_count", Json::u(interface_count)),
+        ("interfaces", Json::Arr(interfaces)),
+        ("privacy", Json::s("MAC addresses not collected; hostname redacted; machine-id only contributes to the SHA-256 system_id pseudonym")),
+        ("epistemic", Json::s("OBSERVED")),
+    ]);
+    let processes_json = Json::from_entries(vec![
+        ("count", opt_u(processes)),
+        ("epistemic", Json::s("OBSERVED")),
+    ]);
+    let privileges_json = Json::from_entries(vec![
+        ("euid", opt_u(euid)),
+        ("is_root", Json::b(is_root)),
+        ("epistemic", Json::s("OBSERVED")),
+    ]);
+
+    let inventory = Json::from_entries(vec![
+        ("cpu", cpu),
+        ("memory", memory),
+        ("thermal", thermal),
+        ("storage", storage),
+        ("network", network),
+        ("gpu", gpu),
+        ("power", power),
+        ("processes", processes_json),
+        ("privileges", privileges_json),
+        ("relations", relations),
+    ]);
+
+    let system = Json::from_entries(vec![
+        ("system_id", Json::s(&system_id)),
+        ("hostname", Json::s(&hostname_policy)),
+        ("os_name", Json::s(&os_name)),
+        ("kernel", Json::s(&kernel)),
+        ("architecture", Json::s(&arch)),
+        ("epistemic", Json::s("OBSERVED; identity pseudonymised")),
+    ]);
+
+    let mut notes: Vec<Json> = Vec::new();
+    notes.push(Json::s("Read-only observation: no writes, no network access, no privileged syscalls, no subprocess execution."));
+    notes.push(Json::s("Hostname is redacted and machine-id is never emitted in clear text; system_id is a SHA-256 pseudonym derived from host identity."));
+    notes.push(Json::s("Missing or inaccessible sources remain null/unavailable and are never converted to zero."));
+    notes.push(Json::s("Core validation checks type/unit/plausibility bounds, not physical authenticity."));
+
+    Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.observer.capture.v2")),
+        ("session_id", Json::s(session_id)),
+        ("system_id", Json::s(&system_id)),
+        ("captured_at_utc", Json::s(&captured_at)),
+        ("monotonic_ns", Json::u(time::monotonic_ns())),
+        ("adapter", Json::from_entries(vec![
+            ("name", Json::s("lattice_rattle_observer")),
+            ("version", Json::s("2.0.0")),
+            ("language", Json::s("Rattle (Rust dialect)")),
+            ("mode", Json::s("read_only")),
+        ])),
+        ("epistemic_class", Json::s("OBSERVED")),
+        ("system", system),
+        ("inventory", inventory),
+        ("observations", Json::Arr(observations)),
+        ("counters", Json::from_entries(vec![
+            ("stat", match counters { Some(value) => value, None => Json::Null }),
+            ("mounts_observed", Json::u(mounts_raw)),
+        ])),
+        ("sources", Json::from_entries(vec![
+            ("read_only", Json::b(true)),
+            ("paths", Json::Arr(vec![
+                Json::s("/proc/cpuinfo"), Json::s("/proc/meminfo"), Json::s("/proc/stat"),
+                Json::s("/proc/loadavg"), Json::s("/proc/uptime"), Json::s("/proc/mounts"),
+                Json::s("/proc/net/dev"), Json::s("/proc/self/status"), Json::s("/etc/os-release"),
+                Json::s("/sys/devices/system/cpu"), Json::s("/sys/class/thermal"), Json::s("/sys/class/drm"),
+            ])),
+        ])),
+        ("notes", Json::Arr(notes)),
+    ])
+}
+
+fn opt_u(value: Option<u64>) -> Json {
+    match value {
+        Some(number) => Json::u(number),
+        None => Json::Null,
+    }
+}
+
+pub fn find_metric<'a>(capture_doc: &'a Json, name: &str) -> Option<&'a Json> {
+    let items = capture_doc.get_array("observations")?;
+    for item in items {
+        if item.get_str("metric") == Some(name) {
+            return Some(item);
+        }
+    }
+    None
+}
+
+pub fn metric_value(capture_doc: &Json, name: &str) -> Option<u64> {
+    find_metric(capture_doc, name).and_then(|item| item.get_u64("value"))
+}
+
+pub fn validation_summary(capture_doc: &Json) -> Json {
+    let Some(items) = capture_doc.get_array("observations") else {
+        return Json::from_entries(vec![
+            ("ok", Json::b(false)),
+            ("accepted", Json::u(0)),
+            ("unavailable", Json::u(0)),
+            ("out_of_bounds", Json::u(0)),
+            ("errors", Json::Arr(vec![Json::s("capture has no observations array")])),
+        ]);
+    };
+    let mut accepted: u64 = 0;
+    let mut unavailable: u64 = 0;
+    let mut out_of_bounds: u64 = 0;
+    let mut errors: Vec<Json> = Vec::new();
+    for item in items {
+        let Some(name) = item.get_str("metric") else {
+            errors.push(Json::s("observation without metric name"));
+            continue;
+        };
+        let Some(kind_code) = item.get_u64("kind_code") else {
+            errors.push(Json::s(&format!("{}: missing kind_code", name)));
+            continue;
+        };
+        if kind_code > 255 {
+            errors.push(Json::s(&format!("{}: kind_code out of range", name)));
+            continue;
+        }
+        let Some(kind) = MetricKind::from_code(kind_code as u8) else {
+            errors.push(Json::s(&format!("{}: unknown metric kind", name)));
+            continue;
+        };
+        let Some(value) = item.get_u64("value") else {
+            unavailable += 1;
+            continue;
+        };
+        if kind.validate(value) {
+            accepted += 1;
+        } else {
+            out_of_bounds += 1;
+            errors.push(Json::s(&format!("{}: value {} exceeds plausibility bound {}", name, value, kind.max_plausible())));
+        }
+    }
+    Json::from_entries(vec![
+        ("ok", Json::b(errors.is_empty())),
+        ("accepted", Json::u(accepted)),
+        ("unavailable", Json::u(unavailable)),
+        ("out_of_bounds", Json::u(out_of_bounds)),
+        ("errors", Json::Arr(errors)),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_list_parser_handles_ranges() {
+        assert_eq!(parse_cpu_list("0-3"), Some(4));
+        assert_eq!(parse_cpu_list("0-1,4,6-7"), Some(5));
+        assert_eq!(parse_cpu_list(""), None);
+        assert_eq!(parse_cpu_list("9-2"), None);
+    }
+
+    #[test]
+    fn busy_ratio_uses_counter_deltas() {
+        let prev = Json::from_entries(vec![("busy_jiffies", Json::u(100)), ("total_jiffies", Json::u(1000))]);
+        let cur = Json::from_entries(vec![("busy_jiffies", Json::u(150)), ("total_jiffies", Json::u(1100))]);
+        assert_eq!(derive_busy_ppm(&prev, &cur), Some(500_000));
+        assert_eq!(derive_busy_ppm(&cur, &prev), None);
+    }
+
+    #[test]
+    fn cache_size_units_convert_to_bytes() {
+        assert_eq!(parse_cache_bytes("32K"), Some(32 * 1024));
+        assert_eq!(parse_cache_bytes("1M"), Some(1024 * 1024));
+        assert_eq!(parse_cache_bytes("128"), Some(128));
+        assert_eq!(parse_cache_bytes("bad"), None);
+    }
+
+    #[test]
+    fn capture_contains_real_metrics_and_no_raw_hostname() {
+        let doc = capture("test-session");
+        assert_eq!(doc.get_str("schema_version"), Some("lattice.observer.capture.v2"));
+        let summary = validation_summary(&doc);
+        assert_eq!(summary.get_bool("ok"), Some(true));
+        assert_eq!(doc.get_str("system_id").map(|s| s.len()), Some(32));
+        assert_eq!(doc.get("system").and_then(|s| s.get_str("hostname")), Some("redacted (privacy policy)"));
+        assert!(doc.get_array("observations").map(|v| v.len()).unwrap_or(0) >= 10);
+    }
+
+    #[test]
+    fn capture_privacy_and_provenance_fields_are_explicit() {
+        let doc = capture("privacy-session");
+        let network = doc.get("inventory").and_then(|v| v.get("network")).expect("network inventory");
+        assert_eq!(network.get_str("privacy").map(|s| s.contains("hostname redacted")), Some(true));
+        assert_eq!(network.get_str("privacy").map(|s| s.contains("MAC addresses not collected")), Some(true));
+        if let Some(interfaces) = network.get_array("interfaces") {
+            for item in interfaces {
+                assert_eq!(item.get_str("mac_address"), Some("not_collected"));
+            }
+        }
+        let sources = doc.get("sources").expect("sources");
+        assert_eq!(sources.get_bool("read_only"), Some(true));
+        let adapter = doc.get("adapter").expect("adapter");
+        assert_eq!(adapter.get_str("mode"), Some("read_only"));
+        assert_eq!(doc.get_str("epistemic_class"), Some("OBSERVED"));
+        assert!(doc.get_str("captured_at_utc").map(|v| v.ends_with('Z')).unwrap_or(false));
+    }
+}

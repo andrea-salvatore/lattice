@@ -1,0 +1,326 @@
+#![dialect(Rust)]
+
+//! Controlled experiment runner with real pre/post OS counter snapshots.
+//! Measurements are OBSERVED; comparisons are DERIVED and descriptive only.
+//! No fault is injected and no experiment is presented as a causal proof.
+
+use crate::integrity;
+use crate::json::Json;
+use crate::observer;
+use crate::storage;
+use crate::time;
+use crate::util;
+use crate::workloads;
+use lattice_core;
+
+pub const EXPERIMENT_SCHEMA: &str = "lattice.experiment.run.v2";
+pub const COMPARISON_SCHEMA: &str = "lattice.experiment.comparison.v2";
+const MAX_TOLERANCE_PPM: u64 = 1_000_000;
+const MAX_METRIC_NS: u64 = 1_000_000_000_000;
+
+fn opt_u(value: Option<u64>) -> Json {
+    match value {
+        Some(number) => Json::u(number),
+        None => Json::Null,
+    }
+}
+
+fn strings_to_json(items: &[&str]) -> Json {
+    let mut out: Vec<Json> = Vec::new();
+    for item in items {
+        out.push(Json::s(item));
+    }
+    Json::Arr(out)
+}
+
+fn scratch_dir(root: &str) -> String {
+    util::path_join(&util::path_join(root, "workloads"), "scratch")
+}
+
+fn derive_counter_summary(pre: &Option<Json>, post: &Option<Json>) -> Json {
+    match (pre, post) {
+        (Some(before), Some(after)) => {
+            let busy_ppm = observer::derive_busy_ppm(before, after);
+            let prev_busy = before.get_u64("busy_jiffies");
+            let prev_total = before.get_u64("total_jiffies");
+            let cur_busy = after.get_u64("busy_jiffies");
+            let cur_total = after.get_u64("total_jiffies");
+            let mut delta_busy: Option<u64> = None;
+            let mut delta_total: Option<u64> = None;
+            if let (Some(a), Some(b)) = (prev_busy, cur_busy) {
+                if b >= a {
+                    delta_busy = Some(b - a);
+                }
+            }
+            if let (Some(a), Some(b)) = (prev_total, cur_total) {
+                if b >= a {
+                    delta_total = Some(b - a);
+                }
+            }
+            let mut doc = Json::from_entries(vec![
+                ("schema_version", Json::s("lattice.counter_derivation.v2")),
+                ("status", Json::s(if busy_ppm.is_some() { "derived" } else { "unavailable" })),
+                ("derived_by", Json::s("lattice_core::ratio_ppm over /proc/stat counter deltas")),
+                ("delta_busy_jiffies", opt_u(delta_busy)),
+                ("delta_total_jiffies", opt_u(delta_total)),
+                ("host_busy_ppm_during_window", opt_u(busy_ppm)),
+                ("scope", Json::s("aggregate host-wide CPU busy ratio between snapshots; includes all processes")),
+            ]);
+            if busy_ppm.is_none() {
+                doc.put("reason", Json::s("counter snapshots were unavailable, non-monotonic or out of bounds"));
+            }
+            doc
+        }
+        _ => Json::from_entries(vec![
+            ("schema_version", Json::s("lattice.counter_derivation.v2")),
+            ("status", Json::s("unavailable")),
+            ("reason", Json::s("counter snapshots were not collected")),
+        ]),
+    }
+}
+
+/// Run one bounded experiment and return its document. If `session` is
+/// provided the result is also recorded in the structured-file store.
+pub fn run_experiment(
+    root: &str,
+    session: Option<&str>,
+    objective: &str,
+    kind: &str,
+    units: u64,
+    seed: u64,
+    tolerance_ppm: u64,
+    allow_intensive: bool,
+) -> Result<Json, String> {
+    let trimmed_objective = objective.trim();
+    if trimmed_objective.is_empty() || trimmed_objective.len() > 512 {
+        return Err(String::from("experiment objective must be 1..=512 characters"));
+    }
+    if tolerance_ppm > MAX_TOLERANCE_PPM {
+        return Err(String::from("tolerance_ppm must be in [0, 1000000]"));
+    }
+    if let Some(session_id) = session {
+        storage::get_session(root, session_id)?;
+    }
+    let experiment_id = storage::new_id("experiment");
+    let started_at = time::utc_now();
+    let start_wall = time::monotonic_ns();
+    let pre = observer::read_cpu_counters();
+    let work = workloads::run(kind, units, seed, &scratch_dir(root), allow_intensive)?;
+    let post = observer::read_cpu_counters();
+    let finish_wall = time::monotonic_ns();
+    let duration_ns = if finish_wall >= start_wall { finish_wall - start_wall } else { 0 };
+    let availability = work.get_str("availability").unwrap_or("unknown");
+    let status = if availability == "available" { "completed" } else { availability };
+    let epistemic = if availability == "available" { "OBSERVED" } else { "UNAVAILABLE" };
+    let counter_derivation = derive_counter_summary(&pre, &post);
+    let config = Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.experiment.config.v2")),
+        ("objective", Json::s(trimmed_objective)),
+        ("workload", Json::from_entries(vec![
+            ("kind", Json::s(kind)),
+            ("units", Json::u(units)),
+            ("seed", Json::u(seed)),
+            ("allow_intensive", Json::b(allow_intensive)),
+        ])),
+        ("tolerance_ppm", Json::u(tolerance_ppm)),
+        ("collect_counters", Json::b(true)),
+        ("session_id", match session { Some(id) => Json::s(id), None => Json::Null }),
+    ]);
+    let config_hash = integrity::hash_document_hex(&config);
+    let mut doc = Json::from_entries(vec![
+        ("schema_version", Json::s(EXPERIMENT_SCHEMA)),
+        ("experiment_id", Json::s(&experiment_id)),
+        ("language", Json::s("Rattle (Rust dialect)")),
+        ("session_id", match session { Some(id) => Json::s(id), None => Json::Null }),
+        ("objective", Json::s(trimmed_objective)),
+        ("kind", Json::s(kind)),
+        ("status", Json::s(status)),
+        ("created_at_utc", Json::s(&started_at)),
+        ("started_at_utc", Json::s(&started_at)),
+        ("finished_at_utc", Json::s(&time::utc_now())),
+        ("duration_ns", Json::u(duration_ns)),
+        ("config", config),
+        ("config_hash", Json::s(&config_hash)),
+        ("workload_result", work.clone()),
+        ("counter_snapshots", Json::from_entries(vec![
+            ("pre", match pre.clone() { Some(v) => v, None => Json::Null }),
+            ("post", match post.clone() { Some(v) => v, None => Json::Null }),
+        ])),
+        ("counter_derivation", counter_derivation),
+        ("comparison", Json::Null),
+        ("stop_reason", Json::s("bounded_workload_finished")),
+        ("epistemic_class", Json::s(epistemic)),
+        ("limitations", strings_to_json(&[
+            "Measurements reflect host state during execution; background activity is uncontrolled.",
+            "Host-wide /proc/stat counters include all processes and have jiffy resolution.",
+            "A comparison between experiments is descriptive and does not establish causation.",
+        ])),
+    ]);
+    if let Some(session_id) = session {
+        let workload_record = storage::record_artifact(
+            root,
+            "workloads",
+            "workload",
+            session_id,
+            &format!("{} workload ({} units)", kind, units),
+            &work,
+        )?;
+        doc.put("workload_record_id", Json::s(workload_record.get_str("record_id").unwrap_or("")));
+        let experiment_record = storage::record_artifact(
+            root,
+            "experiments",
+            "experiment",
+            session_id,
+            trimmed_objective,
+            &doc,
+        )?;
+        doc.put("experiment_record_id", Json::s(experiment_record.get_str("record_id").unwrap_or("")));
+    }
+    Ok(doc)
+}
+
+fn unwrap_stored(document: &Json) -> Json {
+    if document.get_str("schema_version") == Some("lattice.stored_record.v4") {
+        if let Some(inner) = document.get("document") {
+            return inner.clone();
+        }
+    }
+    document.clone()
+}
+
+/// Compare two experiment documents (or stored wrappers) descriptively.
+pub fn compare_experiments(baseline_raw: &Json, candidate_raw: &Json) -> Result<Json, String> {
+    let baseline = unwrap_stored(baseline_raw);
+    let candidate = unwrap_stored(candidate_raw);
+    let base_work = baseline.get("workload_result").cloned().unwrap_or_else(Json::object);
+    let cand_work = candidate.get("workload_result").cloned().unwrap_or_else(Json::object);
+    let base_kind = base_work.get_str("workload").unwrap_or("");
+    let cand_kind = cand_work.get_str("workload").unwrap_or("");
+    let base_id = baseline.get_str("experiment_id").unwrap_or("");
+    let cand_id = candidate.get_str("experiment_id").unwrap_or("");
+    if base_kind.is_empty() || cand_kind.is_empty() {
+        return Ok(Json::from_entries(vec![
+            ("schema_version", Json::s(COMPARISON_SCHEMA)),
+            ("status", Json::s("NOT_COMPARABLE")),
+            ("reason", Json::s("experiment documents do not contain workload results")),
+            ("baseline_experiment_id", Json::s(base_id)),
+            ("candidate_experiment_id", Json::s(cand_id)),
+            ("epistemic_class", Json::s("DERIVED")),
+        ]));
+    }
+    if base_kind != cand_kind {
+        return Ok(Json::from_entries(vec![
+            ("schema_version", Json::s(COMPARISON_SCHEMA)),
+            ("status", Json::s("NOT_COMPARABLE")),
+            ("reason", Json::s("workload kinds differ")),
+            ("baseline_workload", Json::s(base_kind)),
+            ("candidate_workload", Json::s(cand_kind)),
+            ("baseline_experiment_id", Json::s(base_id)),
+            ("candidate_experiment_id", Json::s(cand_id)),
+            ("epistemic_class", Json::s("DERIVED")),
+        ]));
+    }
+    if base_work.get_u64("units") != cand_work.get_u64("units") {
+        return Ok(Json::from_entries(vec![
+            ("schema_version", Json::s(COMPARISON_SCHEMA)),
+            ("status", Json::s("NOT_COMPARABLE")),
+            ("reason", Json::s("workload unit counts differ")),
+            ("baseline_workload", Json::s(base_kind)),
+            ("candidate_workload", Json::s(cand_kind)),
+            ("baseline_experiment_id", Json::s(base_id)),
+            ("candidate_experiment_id", Json::s(cand_id)),
+            ("epistemic_class", Json::s("DERIVED")),
+        ]));
+    }
+    let metric = if base_work.get_u64("cpu_time_ns").is_some() && cand_work.get_u64("cpu_time_ns").is_some() {
+        "cpu_time_ns"
+    } else if base_work.get_u64("wall_time_ns").is_some() && cand_work.get_u64("wall_time_ns").is_some() {
+        "wall_time_ns"
+    } else {
+        ""
+    };
+    if metric.is_empty() {
+        return Ok(Json::from_entries(vec![
+            ("schema_version", Json::s(COMPARISON_SCHEMA)),
+            ("status", Json::s("NOT_COMPARABLE")),
+            ("reason", Json::s("no common timing metric is available")),
+            ("baseline_workload", Json::s(base_kind)),
+            ("candidate_workload", Json::s(cand_kind)),
+            ("baseline_experiment_id", Json::s(base_id)),
+            ("candidate_experiment_id", Json::s(cand_id)),
+            ("epistemic_class", Json::s("DERIVED")),
+        ]));
+    }
+    let base_value = base_work.get_u64(metric).unwrap_or(0);
+    let cand_value = cand_work.get_u64(metric).unwrap_or(0);
+    let difference = (cand_value as i128) - (base_value as i128);
+    let rel_ppm = if base_value > 0 && base_value <= MAX_METRIC_NS && cand_value <= MAX_METRIC_NS {
+        Some(lattice_core::relative_error_ppm(base_value, cand_value))
+    } else {
+        None
+    };
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s(COMPARISON_SCHEMA)),
+        ("status", Json::s("COMPARED")),
+        ("baseline_experiment_id", Json::s(base_id)),
+        ("candidate_experiment_id", Json::s(cand_id)),
+        ("workload", Json::s(base_kind)),
+        ("units", Json::u(base_work.get_u64("units").unwrap_or(0))),
+        ("metric", Json::s(metric)),
+        ("baseline_value", Json::u(base_value)),
+        ("candidate_value", Json::u(cand_value)),
+        ("difference_candidate_minus_baseline", Json::Num(format!("{}", difference))),
+        ("relative_change_ppm", opt_u(rel_ppm)),
+        ("epistemic_class", Json::s("DERIVED")),
+        ("causal_interpretation", Json::s("none")),
+        ("note", Json::s("Descriptive comparison of two measured runs. Host load, frequency and thermal state may differ; this does not establish causation.")),
+    ]))
+}
+
+pub fn list_experiments(root: &str) -> Result<Vec<Json>, String> {
+    storage::list_records(root, "experiments")
+}
+
+pub fn list_workloads(root: &str) -> Result<Vec<Json>, String> {
+    storage::list_records(root, "workloads")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn experiment_records_real_timing_and_counters_in_store() {
+        let base = format!("/tmp/lattice-experiment-test-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&base);
+        storage::init(&base).expect("init");
+        let session = storage::create_session(&base, "experiment test", None, Json::object()).expect("session");
+        let sid = session.get_str("session_id").expect("sid").to_string();
+        let doc = run_experiment(&base, Some(&sid), "bounded CPU check", "cpu", 50_000, 7, 200_000, false).expect("experiment");
+        assert_eq!(doc.get_str("schema_version"), Some(EXPERIMENT_SCHEMA));
+        assert_eq!(doc.get_str("status"), Some("completed"));
+        assert!(doc.get_u64("duration_ns").is_some());
+        let work = doc.get("workload_result").expect("workload");
+        assert_eq!(work.get_str("availability"), Some("available"));
+        assert!(work.get_u64("cpu_time_ns").is_some());
+        let comparison = compare_experiments(&doc, &doc).expect("compare");
+        assert_eq!(comparison.get_str("status"), Some("COMPARED"));
+        assert_eq!(comparison.get_u64("relative_change_ppm"), Some(0));
+        let stored = list_experiments(&base).expect("list");
+        assert_eq!(stored.len(), 1);
+        let audit = storage::verify_audit(&base);
+        assert_eq!(audit.get_bool("ok"), Some(true));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn different_workloads_are_not_comparable() {
+        let base = format!("/tmp/lattice-experiment-cmp-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&base);
+        let a = run_experiment(&base, None, "cpu run", "cpu", 20_000, 1, 200_000, false).expect("a");
+        let b = run_experiment(&base, None, "mem run", "memory", 1, 1, 200_000, false).expect("b");
+        let cmp = compare_experiments(&a, &b).expect("cmp");
+        assert_eq!(cmp.get_str("status"), Some("NOT_COMPARABLE"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

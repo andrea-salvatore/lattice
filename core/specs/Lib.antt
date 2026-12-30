@@ -1,0 +1,86 @@
+-- LATTICE Core specification vocabulary for contracts.
+-- These definitions are the mathematical vocabulary seen by Rattle clauses.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌-◌, ◌*◌, ◌/◌
+from std.Bool use Bool, cond
+from native.Bool use leb
+from std.Option use Option, none as None, some as Some
+from Rattle.lattice_core.types use
+    MetricKind, CpuLogical, CpuOnline, CpuCurrentKHz, CpuMaxKHz, TempMilliC,
+    MemTotalKiB, MemAvailableKiB, MemUsedKiB, CpuBusyPpm, Load1Milli,
+    UptimeSeconds, Unit, Count, KHz, MilliCelsius, KiB, Ppm, MilliLoad, Seconds
+
+abbrev pub max_plausible : MetricKind → ℕ
+max_plausible CpuLogical = 4096
+max_plausible CpuOnline = 4096
+max_plausible CpuCurrentKHz = 10000000
+max_plausible CpuMaxKHz = 10000000
+max_plausible TempMilliC = 200000
+max_plausible MemTotalKiB = 1099511627776
+max_plausible MemAvailableKiB = 1099511627776
+max_plausible MemUsedKiB = 1099511627776
+max_plausible CpuBusyPpm = 1000000
+max_plausible Load1Milli = 10000000000
+max_plausible UptimeSeconds = 10000000000
+
+abbrev pub within_plausible : MetricKind → ℕ → Bool
+within_plausible kind value = leb value (max_plausible kind)
+
+abbrev pub code_of_kind : MetricKind → ℕ
+code_of_kind CpuLogical = 0
+code_of_kind CpuOnline = 1
+code_of_kind CpuCurrentKHz = 2
+code_of_kind CpuMaxKHz = 3
+code_of_kind TempMilliC = 4
+code_of_kind MemTotalKiB = 5
+code_of_kind MemAvailableKiB = 6
+code_of_kind MemUsedKiB = 7
+code_of_kind CpuBusyPpm = 8
+code_of_kind Load1Milli = 9
+code_of_kind UptimeSeconds = 10
+
+abbrev pub kind_from_code : ℕ → Option MetricKind
+kind_from_code zero = Some CpuLogical
+kind_from_code (suc zero) = Some CpuOnline
+kind_from_code (suc (suc zero)) = Some CpuCurrentKHz
+kind_from_code (suc (suc (suc zero))) = Some CpuMaxKHz
+kind_from_code (suc (suc (suc (suc zero)))) = Some TempMilliC
+kind_from_code (suc (suc (suc (suc (suc zero))))) = Some MemTotalKiB
+kind_from_code (suc (suc (suc (suc (suc (suc zero)))))) = Some MemAvailableKiB
+kind_from_code (suc (suc (suc (suc (suc (suc (suc zero))))))) = Some MemUsedKiB
+kind_from_code (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) = Some CpuBusyPpm
+kind_from_code (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) = Some Load1Milli
+kind_from_code (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) = Some UptimeSeconds
+kind_from_code _ = None
+
+abbrev pub unit_for : MetricKind → Unit
+unit_for CpuLogical = Count
+unit_for CpuOnline = Count
+unit_for CpuCurrentKHz = KHz
+unit_for CpuMaxKHz = KHz
+unit_for TempMilliC = MilliCelsius
+unit_for MemTotalKiB = KiB
+unit_for MemAvailableKiB = KiB
+unit_for MemUsedKiB = KiB
+unit_for CpuBusyPpm = Ppm
+unit_for Load1Milli = MilliLoad
+unit_for UptimeSeconds = Seconds
+
+abbrev pub unit_code : Unit → ℕ
+unit_code Count = 0
+unit_code KHz = 1
+unit_code MilliCelsius = 2
+unit_code KiB = 3
+unit_code Ppm = 4
+unit_code MilliLoad = 5
+unit_code Seconds = 6
+
+
+abbrev pub abs_diff : ℕ → ℕ → ℕ
+abs_diff a b = cond (leb b a) (a - b) (b - a)
+
+abbrev pub relative_error_ppm : ℕ → ℕ → ℕ
+relative_error_ppm observed predicted = ((abs_diff observed predicted) * 1000000) / observed
+
+abbrev pub within_tolerance_ppm : ℕ → ℕ → ℕ → Bool
+within_tolerance_ppm observed predicted tolerance = leb ((abs_diff observed predicted) * 1000000) (tolerance * observed)

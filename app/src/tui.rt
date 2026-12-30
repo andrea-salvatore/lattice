@@ -1,0 +1,581 @@
+#![dialect(Rust)]
+
+//! Line-oriented interactive terminal workbench covering all 12 Workbench
+//! areas. Every action delegates to the same CLI/service dispatcher used by
+//! non-interactive commands; unavailable capabilities are reported explicitly.
+
+use crate::cli;
+use crate::cli_common::*;
+use crate::config;
+use crate::storage;
+use crate::util;
+
+fn ask(prompt: &str) -> Option<String> {
+    println!("{}", prompt);
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) => None,
+        Ok(_) => Some(String::from(line.trim())),
+        Err(_) => None,
+    }
+}
+
+fn ask_required(prompt: &str) -> Option<String> {
+    let value = ask(prompt)?;
+    if value.is_empty() {
+        println!("Cancelled (empty input).");
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn pause() {
+    println!("");
+    println!("Press Enter to continue...");
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+}
+
+fn run_cmd(args: Vec<String>) {
+    let _ = cli::execute(&args);
+    pause();
+}
+
+fn arg(value: &str) -> String {
+    String::from(value)
+}
+
+pub fn run(dev: bool) -> u8 {
+    let root = match cli_common_store() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("error: cannot initialize Rattle storage: {}", error);
+            return EXIT_RUNTIME;
+        }
+    };
+    println!("========================================================================");
+    println!(" LATTICE {} - Verified Cyber-Physical Intelligence Platform", APP_VERSION);
+    println!(" Rattle-only terminal workbench | core {}", CORE_VERSION);
+    println!("========================================================================");
+    println!("Config       : {}", config::config_path());
+    println!("Storage      : {} ({})", root, storage::STORAGE_FORMAT);
+    println!("Project root : {}", util::project_root());
+    if dev {
+        println!("DEV MODE     : development session with diagnostics banner; logs via 'lattice status'");
+        println!("Runtime env  : XDG_RUNTIME_DIR={} | LATTICE_DATA_DIR={}",
+            util::env_or("XDG_RUNTIME_DIR", "unset"),
+            util::env_or("LATTICE_DATA_DIR", "default"));
+        println!("Config path  : {}", config::config_path());
+        println!("Storage root : {}", root);
+    }
+    println!("No Python runtime, SQLite database or GUI backend is used.");
+    println!("PROVED applies only to enumerated core contracts. Twin predictions are SIMULATED;");
+    println!("faults are SIMULATED ONLY; causal analysis never establishes causation.");
+    loop {
+        println!("");
+        println!("WORKBENCH MENU");
+        println!("  1  Overview");
+        println!("  2  Hardware Explorer");
+        println!("  3  Live Telemetry");
+        println!("  4  Digital Twin");
+        println!("  5  Experiment Laboratory");
+        println!("  6  Fault Injection Laboratory (simulated only)");
+        println!("  7  Formal Verification");
+        println!("  8  Security & Integrity");
+        println!("  9  Causal Analysis (descriptive only)");
+        println!(" 10  Research Workbench");
+        println!(" 11  Reports & Sessions");
+        println!(" 12  Settings");
+        println!("  0  Exit");
+        let choice = match ask("Select an area [0-12]:") {
+            Some(value) => value,
+            None => {
+                println!("");
+                println!("Session ended.");
+                return EXIT_OK;
+            }
+        };
+        match choice.as_str() {
+            "" | "0" | "q" | "quit" | "exit" => {
+                println!("Session ended.");
+                return EXIT_OK;
+            }
+            "1" => area_overview(),
+            "2" => area_hardware(),
+            "3" => area_telemetry(),
+            "4" => area_twin(),
+            "5" => area_experiments(),
+            "6" => area_faults(),
+            "7" => area_formal(),
+            "8" => area_security(),
+            "9" => area_causal(),
+            "10" => area_research(),
+            "11" => area_reports_sessions(),
+            "12" => area_settings(),
+            other => {
+                println!("Unknown selection '{}'. Enter a number from 0 to 12.", other);
+            }
+        }
+    }
+}
+
+fn cli_common_store() -> Result<String, String> {
+    ensure_store()
+}
+
+fn area_overview() {
+    run_cmd(vec![arg("overview")]);
+}
+
+fn area_hardware() {
+    loop {
+        println!("");
+        println!("HARDWARE EXPLORER");
+        println!("  1  Read-only hardware capture (table)");
+        println!("  2  Capture machine-readable JSON");
+        println!("  3  Save capture JSON to file");
+        println!("  4  Back");
+        let choice = match ask("Choose [1-4]:") {
+            Some(value) => value,
+            None => return,
+        };
+        match choice.as_str() {
+            "1" => run_cmd(vec![arg("hardware")]),
+            "2" => run_cmd(vec![arg("hardware"), arg("--json")]),
+            "3" => {
+                let path = match ask_required("Output JSON path:") { Some(v) => v, None => continue };
+                run_cmd(vec![arg("hardware"), arg("--out"), path]);
+            }
+            "4" | "" => return,
+            _ => println!("Unknown selection."),
+        }
+    }
+}
+
+fn area_telemetry() {
+    let cfg = config::load();
+    let default_samples = cfg.get_u64("telemetry_samples").unwrap_or(5);
+    let default_interval = cfg.get_u64("telemetry_interval_ms").unwrap_or(500);
+    let samples = match ask(&format!("Samples [{}]:", default_samples)) {
+        Some(value) if !value.is_empty() => value,
+        Some(_) => format!("{}", default_samples),
+        None => return,
+    };
+    let interval = match ask(&format!("Interval ms [{}]:", default_interval)) {
+        Some(value) if !value.is_empty() => value,
+        Some(_) => format!("{}", default_interval),
+        None => return,
+    };
+    run_cmd(vec![arg("telemetry"), arg("--samples"), samples, arg("--interval-ms"), interval]);
+}
+
+fn area_twin() {
+    let cfg = config::load();
+    let default_cal = cfg.get_u64("calibration_iterations").unwrap_or(500_000);
+    let default_target = cfg.get_u64("target_iterations").unwrap_or(2_000_000);
+    let default_tol = cfg.get_u64("tolerance_ppm").unwrap_or(200_000);
+    loop {
+        println!("");
+        println!("DIGITAL TWIN (predictions are SIMULATED, not observed)");
+        println!("  1  Status and latest stored model/simulation");
+        println!("  2  Calibrate and simulate target workload");
+        println!("  3  Simulate target workload");
+        println!("  4  Validate by running target workload");
+        println!("  5  What-if over multiple target sizes");
+        println!("  6  Back");
+        let choice = match ask("Choose [1-6]:") {
+            Some(value) => value,
+            None => return,
+        };
+        match choice.as_str() {
+            "1" => run_cmd(vec![arg("twin"), arg("status")]),
+            "2" => {
+                let iterations = match ask(&format!("Calibration iterations [{}]:", default_cal)) {
+                    Some(value) if !value.is_empty() => value,
+                    Some(_) => format!("{}", default_cal),
+                    None => continue,
+                };
+                let target = match ask(&format!("Target iterations [{}]:", default_target)) {
+                    Some(value) if !value.is_empty() => value,
+                    Some(_) => format!("{}", default_target),
+                    None => continue,
+                };
+                let _ = cli::execute(&[arg("twin"), arg("calibrate"), arg("--iterations"), iterations]);
+                let _ = cli::execute(&[arg("twin"), arg("simulate"), arg("--target"), target]);
+                pause();
+            }
+            "3" => {
+                let target = match ask(&format!("Target iterations [{}]:", default_target)) {
+                    Some(value) if !value.is_empty() => value,
+                    Some(_) => format!("{}", default_target),
+                    None => continue,
+                };
+                run_cmd(vec![arg("twin"), arg("simulate"), arg("--target"), target]);
+            }
+            "4" => {
+                let target = match ask(&format!("Validation workload iterations [{}]:", default_target)) {
+                    Some(value) if !value.is_empty() => value,
+                    Some(_) => format!("{}", default_target),
+                    None => continue,
+                };
+                let tolerance = match ask(&format!("Tolerance ppm [{}]:", default_tol)) {
+                    Some(value) if !value.is_empty() => value,
+                    Some(_) => format!("{}", default_tol),
+                    None => continue,
+                };
+                let _ = cli::execute(&[arg("twin"), arg("simulate"), arg("--target"), target.clone()]);
+                let _ = cli::execute(&[arg("twin"), arg("validate"), arg("--run"), arg("--iterations"), target, arg("--tolerance-ppm"), tolerance]);
+                pause();
+            }
+            "5" => {
+                let targets = match ask_required("Targets comma-separated (e.g. 100000,500000,2000000):") { Some(v) => v, None => continue };
+                run_cmd(vec![arg("twin"), arg("what-if"), arg("--targets"), targets]);
+            }
+            "6" | "" => return,
+            _ => println!("Unknown selection."),
+        }
+    }
+}
+
+fn area_experiments() {
+    let cfg = config::load();
+    let default_kind = cfg.get_str("default_workload").unwrap_or("cpu").to_string();
+    let default_units = cfg.get_u64("default_workload_units").unwrap_or(100_000);
+    loop {
+        println!("");
+        println!("EXPERIMENT LABORATORY");
+        println!("  1  Run bounded experiment");
+        println!("  2  List stored experiments");
+        println!("  3  Compare two stored experiments");
+        println!("  4  Back");
+        let choice = match ask("Choose [1-4]:") {
+            Some(value) => value,
+            None => return,
+        };
+        match choice.as_str() {
+            "1" => {
+                let kind = match ask(&format!("Workload kind cpu|memory|storage|network|concurrent|gpu [{}]:", default_kind)) {
+                    Some(value) if !value.is_empty() => value,
+                    Some(_) => default_kind.clone(),
+                    None => continue,
+                };
+                let units = match ask(&format!("Units [{}]:", default_units)) {
+                    Some(value) if !value.is_empty() => value,
+                    Some(_) => format!("{}", default_units),
+                    None => continue,
+                };
+                let objective = match ask("Objective [bounded single-host experiment]:") {
+                    Some(value) if !value.is_empty() => value,
+                    Some(_) => String::from("bounded single-host experiment"),
+                    None => continue,
+                };
+                run_cmd(vec![arg("experiments"), arg("run"), arg("--kind"), kind, arg("--units"), units, arg("--objective"), objective]);
+            }
+            "2" => run_cmd(vec![arg("experiments"), arg("list")]),
+            "3" => {
+                let baseline = match ask_required("Baseline experiment record ID:") { Some(v) => v, None => continue };
+                let candidate = match ask_required("Candidate experiment record ID:") { Some(v) => v, None => continue };
+                run_cmd(vec![arg("experiments"), arg("compare"), baseline, candidate]);
+            }
+            "4" | "" => return,
+            _ => println!("Unknown selection."),
+        }
+    }
+}
+
+fn area_faults() {
+    let cfg = config::load();
+    let default_scenario = cfg.get_str("fault_scenario").unwrap_or("delay").to_string();
+    let default_magnitude = cfg.get_u64("fault_magnitude_milli").unwrap_or(500);
+    loop {
+        println!("");
+        println!("FAULT INJECTION LABORATORY - SIMULATED ONLY (host_effects: none)");
+        println!("  1  List simulated scenarios");
+        println!("  2  Simulate fault against Twin simulation");
+        println!("  3  Back");
+        let choice = match ask("Choose [1-3]:") {
+            Some(value) => value,
+            None => return,
+        };
+        match choice.as_str() {
+            "1" => run_cmd(vec![arg("faults"), arg("list")]),
+            "2" => {
+                let scenario = match ask(&format!("Scenario id [{}]:", default_scenario)) {
+                    Some(value) if !value.is_empty() => value,
+                    Some(_) => default_scenario.clone(),
+                    None => continue,
+                };
+                let magnitude = match ask(&format!("Magnitude milli [{}]:", default_magnitude)) {
+                    Some(value) if !value.is_empty() => value,
+                    Some(_) => format!("{}", default_magnitude),
+                    None => continue,
+                };
+                let source = match ask("Twin simulation record id or JSON path [latest stored]:") {
+                    Some(value) => value,
+                    None => continue,
+                };
+                let mut args = vec![arg("faults"), arg("simulate"), arg("--scenario"), scenario, arg("--magnitude-milli"), magnitude];
+                if !source.is_empty() {
+                    args.push(arg("--simulation"));
+                    args.push(source);
+                }
+                run_cmd(args);
+            }
+            "3" | "" => return,
+            _ => println!("Unknown selection."),
+        }
+    }
+}
+
+fn area_formal() {
+    loop {
+        println!("");
+        println!("FORMAL VERIFICATION (PROVED only for enumerated lattice_core contracts)");
+        println!("  1  Property registry");
+        println!("  2  Verify certificate against current core source and evidence");
+        println!("  3  Show verification certificate");
+        println!("  4  Core contract source inventory");
+        println!("  5  Back");
+        let choice = match ask("Choose [1-5]:") {
+            Some(value) => value,
+            None => return,
+        };
+        match choice.as_str() {
+            "1" => run_cmd(vec![arg("formal"), arg("inventory")]),
+            "2" => run_cmd(vec![arg("formal"), arg("verify")]),
+            "3" => run_cmd(vec![arg("formal"), arg("certificate")]),
+            "4" => run_cmd(vec![arg("formal"), arg("core")]),
+            "5" | "" => return,
+            _ => println!("Unknown selection."),
+        }
+    }
+}
+
+fn area_security() {
+    loop {
+        println!("");
+        println!("SECURITY & INTEGRITY");
+        println!("  1  Overview (storage, audit chain, certificate)");
+        println!("  2  Verify storage audit chain");
+        println!("  3  Storage report");
+        println!("  4  Verify bundle manifest and Merkle root");
+        println!("  5  Seal bundle (create manifest)");
+        println!("  6  Verify Merkle inclusion proof for an artifact");
+        println!("  7  Back");
+        let choice = match ask("Choose [1-7]:") {
+            Some(value) => value,
+            None => return,
+        };
+        match choice.as_str() {
+            "1" => run_cmd(vec![arg("security"), arg("overview")]),
+            "2" => run_cmd(vec![arg("security"), arg("audit")]),
+            "3" => run_cmd(vec![arg("security"), arg("storage")]),
+            "4" => {
+                let dir = match ask_required("Bundle directory:") { Some(v) => v, None => continue };
+                run_cmd(vec![arg("security"), arg("verify"), dir]);
+            }
+            "5" => {
+                let dir = match ask_required("Bundle directory:") { Some(v) => v, None => continue };
+                let title = match ask("Title [LATTICE sealed bundle]:") {
+                    Some(value) if !value.is_empty() => value,
+                    Some(_) => String::from("LATTICE sealed bundle"),
+                    None => continue,
+                };
+                run_cmd(vec![arg("security"), arg("seal"), dir, arg("--title"), title]);
+            }
+            "6" => {
+                let dir = match ask_required("Bundle directory:") { Some(v) => v, None => continue };
+                let artifact = match ask_required("Relative artifact path:") { Some(v) => v, None => continue };
+                run_cmd(vec![arg("security"), arg("proof"), dir, artifact]);
+            }
+            "7" | "" => return,
+            _ => println!("Unknown selection."),
+        }
+    }
+}
+
+fn area_causal() {
+    loop {
+        println!("");
+        println!("CAUSAL ANALYSIS - DESCRIPTIVE ONLY (no causal claim is established)");
+        println!("  1  Analyze stored experiment durations");
+        println!("  2  Analyze integer points from a JSON file");
+        println!("  3  Correlate two JSON series files (exact shared timestamps)");
+        println!("  4  Create a SPECULATIVE hypothesis");
+        println!("  5  Back");
+        let choice = match ask("Choose [1-5]:") {
+            Some(value) => value,
+            None => return,
+        };
+        match choice.as_str() {
+            "1" => run_cmd(vec![arg("causal"), arg("analyze"), arg("--experiments")]),
+            "2" => {
+                let path = match ask_required("Series JSON path:") { Some(v) => v, None => continue };
+                let metric = match ask("Metric name [from file or 'series']:") {
+                    Some(value) => value,
+                    None => continue,
+                };
+                let mut args = vec![arg("causal"), arg("analyze"), arg("--series"), path];
+                if !metric.is_empty() {
+                    args.push(arg("--metric"));
+                    args.push(metric);
+                }
+                run_cmd(args);
+            }
+            "3" => {
+                let path_a = match ask_required("Series A JSON path:") { Some(v) => v, None => continue };
+                let path_b = match ask_required("Series B JSON path:") { Some(v) => v, None => continue };
+                run_cmd(vec![arg("causal"), arg("correlate"), arg("--series-a"), path_a, arg("--series-b"), path_b]);
+            }
+            "4" => {
+                let observation = match ask_required("Observation:") { Some(v) => v, None => continue };
+                let cause = match ask_required("Candidate cause (speculative):") { Some(v) => v, None => continue };
+                run_cmd(vec![arg("causal"), arg("hypothesis"), arg("--observation"), observation, arg("--cause"), cause]);
+            }
+            "5" | "" => return,
+            _ => println!("Unknown selection."),
+        }
+    }
+}
+
+fn area_research() {
+    loop {
+        println!("");
+        println!("RESEARCH WORKBENCH");
+        println!("  1  List entries");
+        println!("  2  Add entry");
+        println!("  3  Update entry status");
+        println!("  4  Back");
+        let choice = match ask("Choose [1-4]:") {
+            Some(value) => value,
+            None => return,
+        };
+        match choice.as_str() {
+            "1" => run_cmd(vec![arg("research"), arg("list")]),
+            "2" => {
+                let kind = match ask("Kind question|hypothesis|observation|method|result|decision|note [note]:") {
+                    Some(value) if !value.is_empty() => value,
+                    Some(_) => String::from("note"),
+                    None => continue,
+                };
+                let title = match ask_required("Title:") { Some(v) => v, None => continue };
+                let content = match ask("Content (single line):") {
+                    Some(value) => value,
+                    None => continue,
+                };
+                let tags = match ask("Tags comma-separated (optional):") {
+                    Some(value) => value,
+                    None => continue,
+                };
+                let mut args = vec![arg("research"), arg("add"), arg("--kind"), kind, arg("--title"), title, arg("--content"), content];
+                if !tags.is_empty() {
+                    args.push(arg("--tags"));
+                    args.push(tags);
+                }
+                run_cmd(args);
+            }
+            "3" => {
+                let id = match ask_required("Research entry ID:") { Some(v) => v, None => continue };
+                let status = match ask_required("New status open|supported|refuted|inconclusive|archived:") { Some(v) => v, None => continue };
+                run_cmd(vec![arg("research"), arg("status"), id, status]);
+            }
+            "4" | "" => return,
+            _ => println!("Unknown selection."),
+        }
+    }
+}
+
+fn area_reports_sessions() {
+    loop {
+        println!("");
+        println!("REPORTS & SESSIONS");
+        println!("  1  List reports (stored + historical sealed bundles, read-only)");
+        println!("  2  List sessions");
+        println!("  3  Show session details");
+        println!("  4  Create session");
+        println!("  5  Seal session");
+        println!("  6  Render session report");
+        println!("  7  Verify report bundle");
+        println!("  8  Back");
+        let choice = match ask("Choose [1-8]:") {
+            Some(value) => value,
+            None => return,
+        };
+        match choice.as_str() {
+            "1" => run_cmd(vec![arg("reports"), arg("list")]),
+            "2" => run_cmd(vec![arg("sessions"), arg("list")]),
+            "3" => {
+                let id = match ask_required("Session ID:") { Some(v) => v, None => continue };
+                run_cmd(vec![arg("sessions"), arg("show"), id]);
+            }
+            "4" => {
+                let label = match ask_required("Session label:") { Some(v) => v, None => continue };
+                run_cmd(vec![arg("sessions"), arg("create"), arg("--label"), label]);
+            }
+            "5" => {
+                let id = match ask_required("Session ID to seal:") { Some(v) => v, None => continue };
+                run_cmd(vec![arg("sessions"), arg("seal"), id]);
+            }
+            "6" => {
+                let id = match ask_required("Session ID:") { Some(v) => v, None => continue };
+                let out = match ask("Output markdown path (empty to print):") {
+                    Some(value) => value,
+                    None => continue,
+                };
+                let mut args = vec![arg("reports"), arg("session"), arg("--session"), id];
+                if !out.is_empty() {
+                    args.push(arg("--out"));
+                    args.push(out);
+                }
+                run_cmd(args);
+            }
+            "7" => {
+                let dir = match ask_required("Bundle directory:") { Some(v) => v, None => continue };
+                run_cmd(vec![arg("reports"), arg("verify"), dir]);
+            }
+            "8" | "" => return,
+            _ => println!("Unknown selection."),
+        }
+    }
+}
+
+fn area_settings() {
+    loop {
+        println!("");
+        println!("SETTINGS");
+        println!("  1  Show effective settings");
+        println!("  2  Set a setting");
+        println!("  3  List known setting keys");
+        println!("  4  Reset to defaults");
+        println!("  5  Show config file path");
+        println!("  6  Back");
+        let choice = match ask("Choose [1-6]:") {
+            Some(value) => value,
+            None => return,
+        };
+        match choice.as_str() {
+            "1" => run_cmd(vec![arg("settings"), arg("show")]),
+            "2" => {
+                let key = match ask_required("Setting key:") { Some(v) => v, None => continue };
+                let value = match ask_required("New value:") { Some(v) => v, None => continue };
+                run_cmd(vec![arg("settings"), arg("set"), key, value]);
+            }
+            "3" => run_cmd(vec![arg("settings"), arg("keys")]),
+            "4" => {
+                let confirm = match ask("Reset all settings to defaults? Type yes to confirm:") {
+                    Some(value) => value,
+                    None => continue,
+                };
+                if confirm == "yes" {
+                    run_cmd(vec![arg("settings"), arg("reset")]);
+                } else {
+                    println!("Reset cancelled.");
+                }
+            }
+            "5" => run_cmd(vec![arg("settings"), arg("path")]),
+            "6" | "" => return,
+            _ => println!("Unknown selection."),
+        }
+    }
+}

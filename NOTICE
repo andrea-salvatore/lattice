@@ -1,0 +1,13 @@
+LATTICE — Low-level Architecture, Testing, Telemetry, Intelligence & Computational Engineering
+
+Copyright 2026 LATTICE contributors
+
+This repository's original source code and documentation are licensed under the
+Apache License, Version 2.0 (see LICENSE), unless a file states otherwise.
+
+External dependencies and tools are not bundled in this repository and remain
+under their own licenses. In particular, Rattle and AnTT are separate research
+software from Anthropic PBC, used here as an external toolchain at the pinned
+commit 3237c1496bb7566637d2bacf51c67d8c984d4e56 and distributed upstream under
+the Apache License, Version 2.0. LATTICE does not claim affiliation with or
+endorsement by Anthropic PBC.

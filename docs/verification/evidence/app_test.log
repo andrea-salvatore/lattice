@@ -1,0 +1,78 @@
+COMMAND: CCACHE_DISABLE=1 bazel test //app:lattice_app_test --test_output=all --nocache_test_results --override_module=rattle=<RATTLE_MODULE> --action_env=CCACHE_DISABLE=1 --color=no
+Computing main repo mapping: 
+Loading: 
+Loading: 0 packages loaded
+Analyzing: target //app:lattice_app_test (0 packages loaded, 0 targets configured)
+Analyzing: target //app:lattice_app_test (0 packages loaded, 0 targets configured)
+
+INFO: Analyzed target //app:lattice_app_test (0 packages loaded, 13 targets configured).
+INFO: From Testing //app:lattice_app_test:
+==================== Test output for //app:lattice_app_test:
+ok      lattice_app::core_bridge_tests::verified_core_arithmetic_is_reachable_from_the_application
+ok      lattice_app::causal::tests::anomaly_detection_finds_large_outlier
+ok      lattice_app::causal::tests::correlation_is_descriptive_and_exact_timestamp_only
+ok      lattice_app::causal::tests::analysis_never_claims_causation
+ok      lattice_app::security::tests::seal_and_verify_bundle_round_trip
+ok      lattice_app::security::tests::unsafe_artifact_path_is_rejected
+ok      lattice_app::config::tests::defaults_and_validation_are_strict
+ok      lattice_app::demo::tests::small_demo_produces_verified_manifest_and_report
+ok      lattice_app::report::tests::report_escapes_cells_and_formats_numbers
+ok      lattice_app::experiments::tests::experiment_records_real_timing_and_counters_in_store
+ok      lattice_app::experiments::tests::different_workloads_are_not_comparable
+ok      lattice_app::faults::tests::scenario_catalog_is_simulated_only
+ok      lattice_app::faults::tests::delay_multiplies_and_reports_no_host_effects
+ok      lattice_app::faults::tests::unknown_scenario_is_rejected
+ok      lattice_app::formal::tests::core_contract_parser_counts_methods_and_clauses
+ok      lattice_app::formal::tests::certificate_verification_distinguishes_document_and_file_hashes
+ok      lattice_app::formal::tests::registry_never_upgrades_application_to_proved
+ok      lattice_app::integrity::tests::document_hash_is_deterministic_and_domain_separated
+ok      lattice_app::integrity::tests::manifest_round_trip_in_temporary_directory
+ok      lattice_app::integrity::tests::unsafe_names_and_symlinks_are_rejected
+ok      lattice_app::integrity::tests::malformed_manifest_is_reported
+ok      lattice_app::observer::tests::cpu_list_parser_handles_ranges
+ok      lattice_app::observer::tests::busy_ratio_uses_counter_deltas
+ok      lattice_app::observer::tests::cache_size_units_convert_to_bytes
+ok      lattice_app::observer::tests::capture_contains_real_metrics_and_no_raw_hostname
+ok      lattice_app::observer::tests::capture_privacy_and_provenance_fields_are_explicit
+ok      lattice_app::json::tests::canonical_orders_keys_without_whitespace
+ok      lattice_app::json::tests::parser_round_trips_unicode_and_escapes
+ok      lattice_app::json::tests::parser_rejects_trailing_and_malformed_input
+ok      lattice_app::json::tests::atomic_save_replaces_content_without_leaving_temporary_files
+ok      lattice_app::sha256::tests::sha256_matches_fips_vectors
+ok      lattice_app::sha256::tests::merkle_root_empty_is_domain_separated
+ok      lattice_app::sha256::tests::merkle_root_matches_reference_single_leaf
+ok      lattice_app::sha256::tests::hex_round_trips
+ok      lattice_app::storage::tests::session_and_audit_chain_round_trip
+ok      lattice_app::storage::tests::tampering_with_audit_entry_is_detected
+ok      lattice_app::storage::tests::artifacts_are_immutable_and_research_is_recorded
+ok      lattice_app::storage::tests::storage_report_counts_and_privacy_fields
+ok      lattice_app::storage::tests::empty_store_audit_verifies_against_genesis_head
+ok      lattice_app::storage::tests::missing_corrupt_or_stale_head_and_corrupt_entries_are_detected
+ok      lattice_app::storage::tests::concurrent_audit_appends_are_serialized_and_chain_verifies
+ok      lattice_app::time::tests::epoch_formatting_is_utc
+ok      lattice_app::time::tests::monotonic_and_cpu_clocks_are_available
+ok      lattice_app::twin::tests::calibration_fits_measured_points_and_simulates
+ok      lattice_app::twin::tests::calibration_rejects_zero_and_out_of_range
+ok      lattice_app::twin::tests::validation_out_of_tolerance_is_reported
+ok      lattice_app::util::tests::decimal_parsers_are_exact
+ok      lattice_app::util::tests::token_sanitizer_blocks_path_characters
+ok      lattice_app::workloads::tests::lcg_is_deterministic
+ok      lattice_app::workloads::tests::cpu_workload_reports_timing_and_bounds
+ok      lattice_app::workloads::tests::intensive_memory_requires_authorization
+ok      lattice_app::workloads::tests::gpu_is_explicitly_unavailable
+ok      lattice_app::workloads::tests::storage_workload_removes_temporary_file
+ok      lattice_app::workloads::tests::loopback_network_is_bounded
+54 passed, 0 failed
+================================================================================
+INFO: Found 1 test target...
+Target //app:lattice_app_test up-to-date:
+  bazel-bin/app/lattice_app_test.sh
+INFO: Elapsed time: 1.143s, Critical Path: 0.82s
+INFO: 2 processes: 20 action cache hit, 1 internal, 2 linux-sandbox.
+INFO: Build completed successfully, 2 total actions
+//app:lattice_app_test                                                   PASSED in 0.8s
+
+Executed 1 out of 1 test: 1 test passes.
+
+ELAPSED_SECONDS=2.550
+EXIT=0

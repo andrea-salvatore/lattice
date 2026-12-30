@@ -1,0 +1,23 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_binary", "rattle_test")
+
+rattle_library(
+    name = "lattice_app",
+    deps = [
+        "//core:lattice_core",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "lattice_rattle",
+    deps = [
+        ":lattice_app",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "lattice_app_test",
+    size = "small",
+    crate = ":lattice_app",
+)

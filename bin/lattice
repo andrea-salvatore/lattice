@@ -1,0 +1,557 @@
+#!/bin/sh
+# LATTICE unified launcher (minimal POSIX shell lifecycle/bootstrap layer).
+#
+# Rattle owns the terminal application, I/O, storage, algorithms and business
+# logic. This script contains no application logic: it only resolves the
+# project root from any working directory, validates bootstrap prerequisites,
+# builds the compiled Rattle binary when needed, manages the interactive
+# terminal session (PID/token-verified stop, XDG runtime/log paths), and
+# delegates every application command to the Rattle binary or test engine.
+
+set -u
+
+APP_NAME="LATTICE"
+SELF="$0"
+while [ -L "$SELF" ]; do
+    target=$(readlink "$SELF") || exit 1
+    case "$target" in
+        /*) SELF="$target" ;;
+        *) SELF="$(dirname -- "$SELF")/$target" ;;
+    esac
+done
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd -P) || {
+    printf 'error: cannot resolve launcher directory\n' >&2
+    exit 1
+}
+PROJECT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P) || {
+    printf 'error: cannot resolve project root\n' >&2
+    exit 1
+}
+
+HOME_DIR="${HOME:-}"
+if [ -z "$HOME_DIR" ]; then
+    HOME_DIR=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)
+fi
+[ -n "$HOME_DIR" ] || HOME_DIR="/tmp"
+
+XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME_DIR/.config}"
+XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME_DIR/.local/share}"
+XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME_DIR/.local/state}"
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    RUNTIME_DIR="${LATTICE_RUNTIME_DIR:-$XDG_RUNTIME_DIR/lattice}"
+else
+    RUNTIME_DIR="${LATTICE_RUNTIME_DIR:-${TMPDIR:-/tmp}/lattice-runtime-$(id -u)}"
+fi
+LOG_DIR="${LATTICE_LOG_DIR:-$XDG_STATE_HOME/lattice/logs}"
+CONFIG_FILE="${LATTICE_CONFIG_FILE:-$XDG_CONFIG_HOME/lattice/config.json}"
+SESSION_FILE="$RUNTIME_DIR/session"
+LOCK_DIR="$RUNTIME_DIR/session.lock"
+LAUNCHER_LOG="$LOG_DIR/launcher.log"
+BUILD_LOG="$LOG_DIR/build.log"
+SESSION_LOG_FILE=""
+
+BINARY="${LATTICE_BINARY:-$PROJECT_ROOT/bazel-bin/app/lattice_rattle}"
+TEST_SCRIPT="$PROJECT_ROOT/scripts/lattice_test_completo.sh"
+INSTALL_SCRIPT="$PROJECT_ROOT/scripts/install_launcher.sh"
+
+ensure_private_dir() {
+    dir="$1"
+    if [ ! -d "$dir" ]; then
+        mkdir -p "$dir" 2>/dev/null || return 1
+        chmod 700 "$dir" 2>/dev/null || true
+    fi
+    return 0
+}
+
+log_event() {
+    if ensure_private_dir "$LOG_DIR" 2>/dev/null; then
+        printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$LAUNCHER_LOG" 2>/dev/null || true
+        if [ -n "$SESSION_LOG_FILE" ]; then
+            printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$SESSION_LOG_FILE" 2>/dev/null || true
+        fi
+    fi
+}
+
+die() {
+    printf 'error: %s\n' "$*" >&2
+    log_event "error: $*"
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+LATTICE launcher (terminal application bootstrap)
+
+Usage:
+  lattice [--help|--version]        Delegate help/version to the Rattle binary
+  lattice                           Launch the interactive terminal workbench
+  lattice dev                       Launch development session with diagnostics banner
+  lattice stop                      Safely stop this project's running session
+  lattice status [--json]           Show running session status
+  lattice test [--full]             Run the shared Rattle test engine (lattice_test_completo.sh)
+  lattice doctor [--json]           Validate dependencies, core, Bazel/Rattle, storage, certificate
+  lattice demo [options]            Run a fresh single-host Hardware Reality vs Digital Twin demo
+  lattice install                   Install per-user launcher (~/.local/bin/lattice) and terminal entry
+  lattice <subsystem> ...           Delegate to the compiled Rattle application binary
+
+Subsystems: overview, hardware, telemetry, twin, experiments, faults, formal,
+security, causal, research, reports, sessions, settings, workloads, doctor, demo.
+
+Environment:
+  LATTICE_RATTLE_MODULE | RATTLE_MODULE | RATTLE_DIR   Rattle checkout (default ~/rattle/rattle)
+  LATTICE_BAZEL                                        Bazel executable override
+  LATTICE_REBUILD=1                                    Force rebuild of the Rattle binary
+  LATTICE_DATA_DIR, XDG_CONFIG_HOME, XDG_RUNTIME_DIR, XDG_STATE_HOME, LATTICE_LOG_DIR
+This launcher owns only OS lifecycle/build operations; all application behavior
+is implemented in Rattle (app/src/*.rt) and the verified Rattle core.
+EOF
+}
+
+validate_project() {
+    [ -f "$PROJECT_ROOT/MODULE.bazel" ] || die "missing MODULE.bazel under $PROJECT_ROOT"
+    [ -f "$PROJECT_ROOT/core/src/lib.rt" ] || die "missing verified Rattle core core/src/lib.rt"
+    [ -f "$PROJECT_ROOT/core/specs/Lib.antt" ] || die "missing core specification core/specs/Lib.antt"
+    [ -f "$PROJECT_ROOT/core/proofs/Lib.antt" ] || die "missing core proof core/proofs/Lib.antt"
+    [ -f "$PROJECT_ROOT/app/src/lib.rt" ] || die "missing Rattle application app/src/lib.rt"
+    [ -f "$PROJECT_ROOT/app/src/main.rt" ] || die "missing Rattle entry point app/src/main.rt"
+}
+
+resolve_bazel() {
+    if [ -n "${LATTICE_BAZEL:-}" ]; then
+        BAZEL_BIN="$LATTICE_BAZEL"
+    else
+        BAZEL_BIN=$(command -v bazel 2>/dev/null || true)
+    fi
+    if [ -z "$BAZEL_BIN" ] || [ ! -x "$BAZEL_BIN" ]; then
+        return 1
+    fi
+    return 0
+}
+
+resolve_rattle_module() {
+    if [ -n "${LATTICE_RATTLE_MODULE:-}" ]; then
+        RATTLE_MODULE_PATH="$LATTICE_RATTLE_MODULE"
+    elif [ -n "${RATTLE_MODULE:-}" ]; then
+        RATTLE_MODULE_PATH="$RATTLE_MODULE"
+    elif [ -n "${RATTLE_DIR:-}" ]; then
+        RATTLE_MODULE_PATH="$RATTLE_DIR"
+    elif [ -f "$HOME_DIR/rattle/rattle/MODULE.bazel" ]; then
+        RATTLE_MODULE_PATH="$HOME_DIR/rattle/rattle"
+    elif [ -f "$HOME_DIR/rattle/MODULE.bazel" ]; then
+        RATTLE_MODULE_PATH="$HOME_DIR/rattle"
+    else
+        RATTLE_MODULE_PATH=""
+    fi
+    if [ -n "$RATTLE_MODULE_PATH" ] && [ -f "$RATTLE_MODULE_PATH/MODULE.bazel" ]; then
+        return 0
+    fi
+    return 1
+}
+
+binary_is_current() {
+    [ -x "$BINARY" ] || return 1
+    if [ "${LATTICE_REBUILD:-0}" = "1" ]; then
+        return 1
+    fi
+    newer=$(find "$PROJECT_ROOT/app/src" "$PROJECT_ROOT/core/src" \
+        -type f -newer "$BINARY" 2>/dev/null | head -n 1)
+    if [ -n "$newer" ]; then
+        return 1
+    fi
+    for build_file in "$PROJECT_ROOT/app/BUILD.bazel" "$PROJECT_ROOT/core/BUILD.bazel" "$PROJECT_ROOT/MODULE.bazel"; do
+        if [ -f "$build_file" ] && [ "$build_file" -nt "$BINARY" ]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+ensure_binary() {
+    validate_project
+    if binary_is_current; then
+        return 0
+    fi
+    if ! resolve_bazel; then
+        die "Bazel not found; install Bazel or set LATTICE_BAZEL (required to build the Rattle binary)"
+    fi
+    if ! resolve_rattle_module; then
+        die "Rattle checkout not found; set RATTLE_MODULE or LATTICE_RATTLE_MODULE (or place it at ~/rattle/rattle)"
+    fi
+    ensure_private_dir "$LOG_DIR" || die "cannot create log directory $LOG_DIR"
+    printf 'Building LATTICE Rattle binary (log: %s)\n' "$BUILD_LOG" >&2
+    log_event "build start binary=$BINARY rattle_module=$RATTLE_MODULE_PATH"
+    if ! (cd "$PROJECT_ROOT" && CCACHE_DISABLE=1 "$BAZEL_BIN" build //app:lattice_rattle \
+        --override_module="rattle=$RATTLE_MODULE_PATH" \
+        --action_env=CCACHE_DISABLE=1) >"$BUILD_LOG" 2>&1; then
+        printf 'error: Bazel build of //app:lattice_rattle failed; see %s\n' "$BUILD_LOG" >&2
+        tail -n 40 "$BUILD_LOG" >&2 || true
+        log_event "build failed"
+        exit 1
+    fi
+    [ -x "$BINARY" ] || die "build completed but binary not found at $BINARY"
+    log_event "build ok"
+    return 0
+}
+
+setup_env() {
+    LATTICE_ROOT="$PROJECT_ROOT"
+    LATTICE_BINARY="$BINARY"
+    export LATTICE_ROOT LATTICE_BINARY
+    if resolve_rattle_module; then
+        LATTICE_RATTLE_MODULE="$RATTLE_MODULE_PATH"
+        export LATTICE_RATTLE_MODULE
+    fi
+    if resolve_bazel; then
+        LATTICE_BAZEL="$BAZEL_BIN"
+        export LATTICE_BAZEL
+    fi
+}
+
+# --- Session helpers -------------------------------------------------------
+
+session_field() {
+    key="$1"
+    [ -f "$SESSION_FILE" ] || return 0
+    sed -n "s/^${key}=//p" "$SESSION_FILE" 2>/dev/null | head -n 1
+}
+
+generate_token() {
+    token=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+    if [ -z "$token" ]; then
+        token="$(date +%s)-$$-$(date +%N 2>/dev/null || date +%s)"
+    fi
+    printf '%s' "$token"
+}
+
+utc_now() {
+    date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+# Verify that pid is alive, still runs our binary, and carries our session token
+# in its initial environment (read from /proc/<pid>/environ).
+verify_binary_pid() {
+    v_pid="$1"
+    v_token="$2"
+    v_binary="$3"
+    [ -n "$v_pid" ] || return 1
+    case "$v_pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ -r "/proc/$v_pid/cmdline" ] || return 1
+    [ -r "/proc/$v_pid/environ" ] || return 1
+    if ! tr '\0' '\n' <"/proc/$v_pid/environ" 2>/dev/null | grep -Fxq "LATTICE_SESSION_TOKEN=$v_token"; then
+        return 1
+    fi
+    cmdline=$(tr '\0' ' ' <"/proc/$v_pid/cmdline" 2>/dev/null || true)
+    case "$cmdline" in
+        *"$v_binary"*) ;;
+        *"lattice_rattle"*) ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+verify_wrapper_pid() {
+    w_pid="$1"
+    [ -n "$w_pid" ] || return 1
+    case "$w_pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ -r "/proc/$w_pid/cmdline" ] || return 1
+    cmdline=$(tr '\0' ' ' <"/proc/$w_pid/cmdline" 2>/dev/null || true)
+    case "$cmdline" in
+        *"bin/lattice"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+acquire_lock() {
+    ensure_private_dir "$RUNTIME_DIR" || return 1
+    attempts=0
+    while [ "$attempts" -lt 20 ]; do
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            printf '%s\n' "$$" >"$LOCK_DIR/pid" 2>/dev/null || true
+            return 0
+        fi
+        owner=$(sed -n '1p' "$LOCK_DIR/pid" 2>/dev/null || true)
+        if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+            rm -rf "$LOCK_DIR" 2>/dev/null || true
+            continue
+        fi
+        sleep 0.1 2>/dev/null || sleep 1
+        attempts=$((attempts + 1))
+    done
+    return 1
+}
+
+release_lock() {
+    if [ -f "$LOCK_DIR/pid" ]; then
+        owner=$(sed -n '1p' "$LOCK_DIR/pid" 2>/dev/null || true)
+        if [ "$owner" = "$$" ]; then
+            rm -rf "$LOCK_DIR" 2>/dev/null || true
+        fi
+    fi
+}
+
+json_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+show_status() {
+    json_mode=0
+    for arg in "$@"; do
+        case "$arg" in
+            --json) json_mode=1 ;;
+            *) die "status: unknown option '$arg'" ;;
+        esac
+    done
+    running=false
+    pid=""
+    token=""
+    root=""
+    binary=""
+    command=""
+    started=""
+    wrapper_pid=""
+    log_file=""
+    if [ -f "$SESSION_FILE" ]; then
+        pid=$(session_field pid)
+        token=$(session_field token)
+        root=$(session_field project_root)
+        binary=$(session_field binary)
+        command=$(session_field command)
+        started=$(session_field started_at_utc)
+        wrapper_pid=$(session_field wrapper_pid)
+        log_file=$(session_field log_file)
+        if verify_binary_pid "$pid" "$token" "$binary"; then
+            running=true
+        fi
+    fi
+    if [ "$json_mode" -eq 1 ]; then
+        if [ "$running" = "true" ]; then
+            printf '{"schema_version":"lattice.launcher_status.v1","running":true,"pid":%s,"wrapper_pid":%s,"project_root":"%s","binary":"%s","command":"%s","started_at_utc":"%s","runtime_dir":"%s","session_file":"%s","log_file":"%s"}\n' \
+                "$pid" "${wrapper_pid:-0}" "$(json_escape "$root")" "$(json_escape "$binary")" "$(json_escape "$command")" "$(json_escape "$started")" "$(json_escape "$RUNTIME_DIR")" "$(json_escape "$SESSION_FILE")" "$(json_escape "${log_file:-$LAUNCHER_LOG}")"
+        else
+            printf '{"schema_version":"lattice.launcher_status.v1","running":false,"pid":null,"project_root":"%s","runtime_dir":"%s","session_file":"%s","log_file":"%s"}\n' \
+                "$(json_escape "$PROJECT_ROOT")" "$(json_escape "$RUNTIME_DIR")" "$(json_escape "$SESSION_FILE")" "$(json_escape "$LAUNCHER_LOG")"
+        fi
+        return 0
+    fi
+    if [ "$running" = "true" ]; then
+        printf 'LATTICE session: RUNNING\n'
+        printf '  PID           : %s\n' "$pid"
+        printf '  Project root  : %s\n' "$root"
+        printf '  Command       : %s\n' "$command"
+        printf '  Binary        : %s\n' "$binary"
+        printf '  Started (UTC) : %s\n' "$started"
+        printf '  Runtime file  : %s\n' "$SESSION_FILE"
+        printf '  Log file      : %s\n' "${log_file:-$LAUNCHER_LOG}"
+    else
+        printf 'LATTICE session: NOT RUNNING\n'
+        printf '  Project root  : %s\n' "$PROJECT_ROOT"
+        printf '  Runtime file  : %s\n' "$SESSION_FILE"
+    fi
+}
+
+stop_session() {
+    for arg in "$@"; do
+        die "stop: unknown option '$arg'"
+    done
+    if [ ! -f "$SESSION_FILE" ]; then
+        printf 'No active LATTICE session to stop.\n'
+        return 0
+    fi
+    pid=$(session_field pid)
+    token=$(session_field token)
+    root=$(session_field project_root)
+    binary=$(session_field binary)
+    wrapper_pid=$(session_field wrapper_pid)
+    if [ "$root" != "$PROJECT_ROOT" ]; then
+        die "active session belongs to another project root ('$root'); refusing to stop it"
+    fi
+    if ! verify_binary_pid "$pid" "$token" "$binary"; then
+        if [ -n "$pid" ] && [ -d "/proc/$pid" ]; then
+            printf 'Session record is stale or token does not match live PID %s; no process was signalled. Cleaning stale session record.\n' "$pid" >&2
+        else
+            printf 'Cleaning stale session record (process not running).\n' >&2
+        fi
+        rm -f "$SESSION_FILE" 2>/dev/null || true
+        log_event "stop stale cleanup"
+        return 0
+    fi
+    log_event "stop request pid=$pid"
+    kill -TERM "$pid" 2>/dev/null || true
+    waited=0
+    while [ "$waited" -lt 50 ]; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1 2>/dev/null || sleep 1
+        waited=$((waited + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        if verify_binary_pid "$pid" "$token" "$binary"; then
+            log_event "stop escalate SIGKILL pid=$pid"
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    fi
+    # Give the wrapper a moment to run its EXIT cleanup, then clean up or stop
+    # only our own verified wrapper if it is still present.
+    waited=0
+    while [ -f "$SESSION_FILE" ] && [ "$waited" -lt 20 ]; do
+        sleep 0.1 2>/dev/null || sleep 1
+        waited=$((waited + 1))
+    done
+    if [ -n "$wrapper_pid" ] && kill -0 "$wrapper_pid" 2>/dev/null && verify_wrapper_pid "$wrapper_pid"; then
+        kill -TERM "$wrapper_pid" 2>/dev/null || true
+        sleep 0.1 2>/dev/null || sleep 1
+    fi
+    if [ -f "$SESSION_FILE" ]; then
+        current_token=$(session_field token)
+        if [ "$current_token" = "$token" ]; then
+            rm -f "$SESSION_FILE" 2>/dev/null || true
+        fi
+    fi
+    log_event "stop complete pid=$pid"
+    printf 'Stopped LATTICE session %s.\n' "$pid"
+    return 0
+}
+
+run_session() {
+    # $1 = display command label; remaining args passed to the Rattle binary.
+    label="$1"
+    shift
+    ensure_binary
+    setup_env
+    ensure_private_dir "$RUNTIME_DIR" || die "cannot create runtime directory $RUNTIME_DIR"
+    ensure_private_dir "$LOG_DIR" || die "cannot create log directory $LOG_DIR"
+    if ! acquire_lock; then
+        die "another LATTICE session start/stop is in progress"
+    fi
+    if [ -f "$SESSION_FILE" ]; then
+        old_pid=$(session_field pid)
+        old_token=$(session_field token)
+        old_root=$(session_field project_root)
+        old_binary=$(session_field binary)
+        if verify_binary_pid "$old_pid" "$old_token" "$old_binary"; then
+            release_lock
+            die "a LATTICE session is already running (pid $old_pid, project root $old_root); use 'lattice stop' or 'lattice status'"
+        fi
+        rm -f "$SESSION_FILE" 2>/dev/null || true
+    fi
+
+    TOKEN=$(generate_token)
+    SESSION_LOG_FILE="$LOG_DIR/session-$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
+    LATTICE_SESSION_TOKEN="$TOKEN"
+    export LATTICE_SESSION_TOKEN
+
+    child_pid=""
+    terminating=""
+    cleanup_session() {
+        status=$?
+        if [ -n "$child_pid" ] && kill -0 "$child_pid" 2>/dev/null; then
+            kill -TERM "$child_pid" 2>/dev/null || true
+            sleep 0.2 2>/dev/null || true
+            if kill -0 "$child_pid" 2>/dev/null; then
+                kill -KILL "$child_pid" 2>/dev/null || true
+            fi
+        fi
+        if [ -f "$SESSION_FILE" ]; then
+            current=$(session_field token)
+            if [ "$current" = "$TOKEN" ]; then
+                rm -f "$SESSION_FILE" 2>/dev/null || true
+            fi
+        fi
+        release_lock
+        log_event "session end label=$label status=$status pid=${child_pid:-none}"
+        exit "$status"
+    }
+    trap cleanup_session EXIT
+    trap 'terminating=1; if [ -n "$child_pid" ]; then kill -TERM "$child_pid" 2>/dev/null || true; fi; exit 130' INT
+    trap 'terminating=1; if [ -n "$child_pid" ]; then kill -TERM "$child_pid" 2>/dev/null || true; fi; exit 143' TERM
+    trap 'terminating=1; if [ -n "$child_pid" ]; then kill -TERM "$child_pid" 2>/dev/null || true; fi; exit 129' HUP
+
+    log_event "session start label=$label root=$PROJECT_ROOT binary=$BINARY"
+    printf 'LATTICE session starting (%s). Use "lattice stop" from another terminal to stop it.\n' "$label"
+    # The Rattle binary runs as a foreground child in the same process group so
+    # it keeps terminal input; the shell wrapper owns signal handling and state.
+    # Save stdin on fd 3 because POSIX shells redirect a background job's stdin
+    # from /dev/null when job control is disabled.
+    exec 3<&0
+    "$BINARY" "$@" <&3 &
+    child_pid=$!
+    exec 3<&-
+    {
+        printf 'schema=lattice.launcher_session.v2\n'
+        printf 'pid=%s\n' "$child_pid"
+        printf 'wrapper_pid=%s\n' "$$"
+        printf 'token=%s\n' "$TOKEN"
+        printf 'project_root=%s\n' "$PROJECT_ROOT"
+        printf 'binary=%s\n' "$BINARY"
+        printf 'command=%s\n' "$label"
+        printf 'started_at_utc=%s\n' "$(utc_now)"
+        printf 'log_file=%s\n' "$SESSION_LOG_FILE"
+    } >"$SESSION_FILE.tmp.$$"
+    chmod 600 "$SESSION_FILE.tmp.$$" 2>/dev/null || true
+    mv -f "$SESSION_FILE.tmp.$$" "$SESSION_FILE"
+    release_lock
+
+    wait "$child_pid"
+    child_status=$?
+    child_pid=""
+    log_event "session child exit label=$label status=$child_status"
+    exit "$child_status"
+}
+
+# --- Main dispatch ---------------------------------------------------------
+
+if [ "$#" -eq 0 ]; then
+    run_session "interactive" 
+fi
+
+command_name="$1"
+shift
+
+case "$command_name" in
+    -h|--help|help)
+        # The launcher help above is lifecycle-focused; prefer the current
+        # Rattle binary help when it is already built so subsystem docs stay in
+        # the single Rattle application. Never fail or build just to show help.
+        if [ -x "$BINARY" ] && binary_is_current; then
+            setup_env
+            exec "$BINARY" "$command_name" "$@"
+        fi
+        usage
+        ;;
+    --version|-V|version)
+        ensure_binary
+        setup_env
+        exec "$BINARY" "$command_name" "$@"
+        ;;
+    dev|--dev|tui|ui|interactive)
+        run_session "$command_name" "$command_name" "$@"
+        ;;
+    stop)
+        stop_session "$@"
+        ;;
+    status)
+        show_status "$@"
+        ;;
+    test)
+        [ -x "$TEST_SCRIPT" ] || die "test engine missing or not executable: $TEST_SCRIPT"
+        log_event "delegate test $*"
+        exec "$TEST_SCRIPT" "$@"
+        ;;
+    install|install-launcher)
+        [ -f "$INSTALL_SCRIPT" ] || die "installer script missing: $INSTALL_SCRIPT"
+        exec /bin/sh "$INSTALL_SCRIPT" "$@"
+        ;;
+    help-launcher)
+        usage
+        ;;
+    *)
+        ensure_binary
+        setup_env
+        exec "$BINARY" "$command_name" "$@"
+        ;;
+esac

@@ -1,0 +1,19 @@
+"""LATTICE — build module for the verified Rattle core and terminal application."""
+
+module(
+    name = "lattice",
+    version = "0.3.0",
+)
+
+# Rattle is an external research preview and is not published on the Bazel
+# Central Registry. Supply a local Rattle MODULE checkout explicitly when
+# building, e.g.:
+#
+#   bazel build //app:lattice_rattle \
+#       --override_module=rattle=/path/to/rattle/rattle \
+#       --action_env=CCACHE_DISABLE=1
+#
+# The unified `lattice` launcher resolves RATTLE_MODULE/LATTICE_RATTLE_MODULE
+# (or ~/rattle/rattle) and supplies this flag automatically. No
+# machine-specific absolute path is committed here.
+bazel_dep(name = "rattle", version = "0.0.0")

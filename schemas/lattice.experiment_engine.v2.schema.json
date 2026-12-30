@@ -1,0 +1,243 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LATTICE Controlled Experiment v2",
+  "description": "Controlled experiment configuration, execution and comparison with pre/post counter snapshots, explicit authorization for intensive workloads, manual/automatic stop and hash references.",
+  "$defs": {
+    "hash_ref": {
+      "type": "object",
+      "required": [
+        "algorithm",
+        "domain",
+        "canonicalization",
+        "bytes",
+        "sha256"
+      ],
+      "properties": {
+        "algorithm": {
+          "const": "sha256"
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "canonicalization": {
+          "type": "string",
+          "minLength": 1
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+    },
+    "experiment_config": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "objective",
+        "workload",
+        "tolerance_ppm",
+        "collect_counters"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "lattice.experiment.config.v2"
+        },
+        "objective": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "workload": {
+          "type": "object"
+        },
+        "tolerance_ppm": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "collect_counters": {
+          "type": "boolean"
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "experiment_run": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "experiment_id",
+        "objective",
+        "kind",
+        "status",
+        "config",
+        "config_hash",
+        "workload_result",
+        "epistemic_class",
+        "limitations"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "lattice.experiment.run.v2"
+        },
+        "experiment_id": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F-]{36}$"
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "objective": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "kind": {
+          "enum": [
+            "cpu",
+            "memory",
+            "storage",
+            "network",
+            "concurrent",
+            "gpu"
+          ]
+        },
+        "status": {
+          "enum": [
+            "completed",
+            "partial",
+            "error",
+            "stopped",
+            "timeout",
+            "unavailable"
+          ]
+        },
+        "created_at_utc": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "started_at_utc": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "finished_at_utc": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "duration_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "config": {
+          "$ref": "#/$defs/experiment_config"
+        },
+        "config_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "workload_result": {
+          "type": "object"
+        },
+        "counter_snapshots": {
+          "type": "object"
+        },
+        "counter_derivation": {
+          "type": "object"
+        },
+        "comparison": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "stop_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "epistemic_class": {
+          "enum": [
+            "OBSERVED",
+            "UNKNOWN"
+          ]
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "experiment_comparison": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "status",
+        "epistemic_class",
+        "note"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "lattice.experiment.comparison.v2"
+        },
+        "status": {
+          "enum": [
+            "COMPARED",
+            "NOT_COMPARABLE",
+            "INSUFFICIENT_DATA"
+          ]
+        },
+        "metric": {
+          "type": "string"
+        },
+        "baseline_experiment_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "candidate_experiment_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "epistemic_class": {
+          "enum": [
+            "DERIVED",
+            "UNKNOWN"
+          ]
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/experiment_config"
+    },
+    {
+      "$ref": "#/$defs/experiment_run"
+    },
+    {
+      "$ref": "#/$defs/experiment_comparison"
+    }
+  ]
+}

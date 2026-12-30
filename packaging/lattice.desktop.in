@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=LATTICE
+Comment=Verified Cyber-Physical Intelligence Platform (Rattle terminal application)
+Exec="@EXEC@"
+Path=@PROJECT_ROOT@
+Icon=@ICON@
+Terminal=true
+Categories=Science;Development;
+StartupNotify=true
+X-LATTICE-Generated=true
+X-LATTICE-Interface=terminal

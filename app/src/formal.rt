@@ -1,0 +1,552 @@
+#![dialect(Rust)]
+
+//! Formal-verification property registry and certificate verification.
+//! PROVED is claimed only for the enumerated Rattle/AnTT core contracts when
+//! the certificate matches the current core source and records a passing
+//! core build. Application code is TESTED or UNVERIFIED, never silently
+//! promoted. Whole-program proof and physical truth are not claimed.
+
+use crate::integrity;
+use crate::json;
+use crate::json::Json;
+use crate::sha256;
+use crate::time;
+use crate::util;
+
+pub const INVENTORY_SCHEMA: &str = "lattice.formal_inventory.v1";
+pub const CERTIFICATE_SCHEMA: &str = "lattice.verification_certificate.v1";
+pub const CERTIFICATE_PATH: &str = "docs/verification/verification_certificate.v1.json";
+
+fn opt_u(value: Option<u64>) -> Json {
+    match value {
+        Some(number) => Json::u(number),
+        None => Json::Null,
+    }
+}
+
+fn strings_to_json(items: &[&str]) -> Json {
+    let mut out: Vec<Json> = Vec::new();
+    for item in items {
+        out.push(Json::s(item));
+    }
+    Json::Arr(out)
+}
+
+/// Scan Rattle core source and count declared contract clauses per public
+/// function. This is a source inventory, not a proof checker.
+pub fn parse_core_contracts(source: &str) -> Json {
+    let mut names: Vec<String> = Vec::new();
+    let mut requires_counts: Vec<u64> = Vec::new();
+    let mut ensures_counts: Vec<u64> = Vec::new();
+    let mut current_impl = String::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("impl ") {
+            let rest = &trimmed[5..];
+            let head = rest.split('{').next().unwrap_or(rest).trim();
+            current_impl = String::from(head);
+        } else if trimmed.starts_with("pub fn ") {
+            let rest = &trimmed[7..];
+            let raw_name = rest.split('(').next().unwrap_or(rest).trim();
+            let full = if current_impl.is_empty() {
+                String::from(raw_name)
+            } else {
+                format!("{}::{}", current_impl, raw_name)
+            };
+            names.push(full);
+            requires_counts.push(0);
+            ensures_counts.push(0);
+        } else if trimmed.starts_with("requires") {
+            let len = names.len();
+            if len > 0 {
+                requires_counts[len - 1] += 1;
+            }
+        } else if trimmed.starts_with("ensures") {
+            let len = names.len();
+            if len > 0 {
+                ensures_counts[len - 1] += 1;
+            }
+        }
+    }
+    let mut functions: Vec<Json> = Vec::new();
+    let mut contract_functions: u64 = 0;
+    let mut total_ensures: u64 = 0;
+    let mut total_requires: u64 = 0;
+    for index in 0..names.len() {
+        if ensures_counts[index] > 0 {
+            contract_functions += 1;
+        }
+        total_ensures += ensures_counts[index];
+        total_requires += requires_counts[index];
+        functions.push(Json::from_entries(vec![
+            ("name", Json::s(&names[index])),
+            ("requires_clauses", Json::u(requires_counts[index])),
+            ("ensures_clauses", Json::u(ensures_counts[index])),
+            ("has_contract", Json::b(ensures_counts[index] > 0)),
+        ]));
+    }
+    Json::from_entries(vec![
+        ("function_count", Json::u(names.len() as u64)),
+        ("contract_function_count", Json::u(contract_functions)),
+        ("ensures_clause_count", Json::u(total_ensures)),
+        ("requires_clause_count", Json::u(total_requires)),
+        ("functions", Json::Arr(functions)),
+    ])
+}
+
+pub fn certificate_path(project_root: &str) -> String {
+    util::path_join(project_root, CERTIFICATE_PATH)
+}
+
+pub fn load_certificate(project_root: &str) -> Result<Json, String> {
+    let path = certificate_path(project_root);
+    if !util::file_exists(&path) {
+        return Err(String::from("verification certificate is missing"));
+    }
+    json::load(&path)
+}
+
+fn certificate_consistency(certificate: &Result<Json, String>, contracts: &Json) -> (bool, String, Option<Json>) {
+    match certificate {
+        Err(error) => (false, format!("certificate unavailable: {}", error), None),
+        Ok(cert) => {
+            if cert.get_str("schema_version") != Some(CERTIFICATE_SCHEMA) {
+                return (false, String::from("certificate schema mismatch"), Some(cert.clone()));
+            }
+            let actual_functions = contracts.get_u64("contract_function_count").unwrap_or(0);
+            let actual_ensures = contracts.get_u64("ensures_clause_count").unwrap_or(0);
+            let cert_functions = cert.get_u64("core_contract_function_count").unwrap_or(0);
+            let cert_ensures = cert.get_u64("core_ensures_clause_count").unwrap_or(0);
+            if cert_functions != actual_functions || cert_ensures != actual_ensures {
+                return (
+                    false,
+                    format!(
+                        "certificate records {} contract functions / {} ensures clauses but current core source has {} / {}",
+                        cert_functions, cert_ensures, actual_functions, actual_ensures
+                    ),
+                    Some(cert.clone()),
+                );
+            }
+            if cert.get_u64("core_build_exit_code") != Some(0) {
+                return (false, String::from("certificate does not record a successful core build"), Some(cert.clone()));
+            }
+            (true, String::from("certificate matches current core source contract counts and records a passing core build"), Some(cert.clone()))
+        }
+    }
+}
+
+fn property(id: &str, category: &str, status: &str, statement: &str, scope: &str, evidence: &[&str], assumptions: &[&str], limitations: &[&str]) -> Json {
+    let mut ev: Vec<Json> = Vec::new();
+    for path in evidence {
+        ev.push(Json::from_entries(vec![
+            ("kind", Json::s("repository_artifact")),
+            ("path", Json::s(path)),
+        ]));
+    }
+    Json::from_entries(vec![
+        ("property_id", Json::s(id)),
+        ("category", Json::s(category)),
+        ("status", Json::s(status)),
+        ("statement", Json::s(statement)),
+        ("scope", Json::s(scope)),
+        ("evidence", Json::Arr(ev)),
+        ("assumptions", strings_to_json(assumptions)),
+        ("limitations", strings_to_json(limitations)),
+    ])
+}
+
+fn build_registry(contracts: &Json, consistent: bool, reason: &str, certificate: &Option<Json>) -> Json {
+    let mut properties: Vec<Json> = Vec::new();
+    let core_status = if consistent { "PROVED" } else { "UNVERIFIED" };
+    if let Some(functions) = contracts.get_array("functions") {
+        for (index, function) in functions.iter().enumerate() {
+            let ensures_count = function.get_u64("ensures_clauses").unwrap_or(0);
+            if ensures_count == 0 {
+                continue;
+            }
+            let name = function.get_str("name").unwrap_or("unknown");
+            let requires_count = function.get_u64("requires_clauses").unwrap_or(0);
+            let property_id = format!("core.{}.contract", name);
+            let category = if name.contains("from_code") || name.contains("validate") || name.contains("unit") || name.contains("max_plausible") || name.contains("code") {
+                "data_structures"
+            } else {
+                "arithmetic"
+            };
+            let statement = format!(
+                "The {} ensures clause(s) of lattice_core::{} are checked by the Rattle/AnTT proof checker; {} requires clause(s) constrain the domain.",
+                ensures_count, name, requires_count
+            );
+            let limitation = if consistent {
+                "Covers only this pure core function's contract in core/src/lib.rt and core/specs/Lib.antt; does not prove adapters, I/O, the Rattle application, workload measurements, model validity or causality."
+            } else {
+                "Not claimed as PROVED until the verification certificate matches the current core source and records a passing core build."
+            };
+            let mut item = property(
+                &property_id,
+                category,
+                core_status,
+                &statement,
+                "Rattle crate lattice_core (core/src/lib.rt) only.",
+                &["core/src/lib.rt", "core/specs/Lib.antt", "core/proofs/Lib.antt", CERTIFICATE_PATH],
+                &[],
+                &[limitation],
+            );
+            item.put("core_function_index", Json::u(index as u64));
+            properties.push(item);
+        }
+    }
+    let consistency_status = if consistent { "TESTED" } else if certificate.is_some() { "FAILED" } else { "UNVERIFIED" };
+    properties.push(property(
+        "verification.certificate.consistency",
+        "invariants",
+        consistency_status,
+        "The verification certificate schema and recorded core contract counts match the current core source.",
+        "docs/verification/verification_certificate.v1.json vs core/src/lib.rt.",
+        &[CERTIFICATE_PATH, "core/src/lib.rt"],
+        &[],
+        &[reason],
+    ));
+    properties.push(property(
+        "observer.proc_sysfs.bounded",
+        "parsers",
+        "TESTED",
+        "Read-only /proc and /sys observation rejects malformed numeric input, bounds reads and never emits raw hostname or MAC addresses.",
+        "app/src/observer.rt; Rattle test module in the same crate.",
+        &["app/src/observer.rt", "tests in //app:lattice_app_test"],
+        &[],
+        &["Tested on the local host and synthetic parser inputs; kernel/sysfs truthfulness is ASSUMED/UNVERIFIED."],
+    ));
+    properties.push(property(
+        "serialization.json_canonical",
+        "serialization",
+        "TESTED",
+        "JSON parsing and canonical serialization round-trip valid documents, sort object keys and reject malformed input.",
+        "app/src/json.rt; Rattle tests.",
+        &["app/src/json.rt"],
+        &[],
+        &["Parser limits and fuzzing beyond declared tests are not formally verified."],
+    ));
+    properties.push(property(
+        "integrity.sha256_merkle_manifest",
+        "integrity",
+        "TESTED",
+        "SHA-256 matches FIPS vectors; manifest verification detects modified, missing, duplicate, symlinked and unsafe-path artifacts; Merkle inclusion proofs verify.",
+        "app/src/sha256.rt and app/src/integrity.rt; Rattle tests.",
+        &["app/src/sha256.rt", "app/src/integrity.rt"],
+        &[],
+        &["Detects change relative to a manifest; does not authenticate the manifest without an external trusted root or signature."],
+    ));
+    properties.push(property(
+        "workloads.bounded_safety",
+        "buffers",
+        "TESTED",
+        "CPU, memory, storage, loopback-network and concurrent workloads enforce declared bounds and reject unauthorized intensive runs; GPU is explicitly unavailable.",
+        "app/src/workloads.rt; Rattle tests.",
+        &["app/src/workloads.rt"],
+        &[],
+        &["Bounded inside the Rattle process; no real fault, privileged operation or remote network target is used."],
+    ));
+    properties.push(property(
+        "twin.arithmetic_and_validation",
+        "twin",
+        "TESTED",
+        "Calibration, simulation and tolerance comparison use exact integer arithmetic and the verified core primitives; unavailable domains are never filled with invented values.",
+        "app/src/twin.rt; Rattle tests.",
+        &["app/src/twin.rt", "app/src/observer.rt"],
+        &["Cost per deterministic LCG iteration is approximately constant on the same host and runtime."],
+        &["Physical validity and general accuracy of the Digital Twin are UNVERIFIED; only arithmetic and workflow behavior are tested."],
+    ));
+    properties.push(property(
+        "storage.audit_chain_and_structured_files",
+        "integrity",
+        "TESTED",
+        "The Rattle-native structured-file store writes immutable JSON records and a SHA-256 hash-chained audit log; tampering with an entry is detected by verification.",
+        "app/src/storage.rt; Rattle tests.",
+        &["app/src/storage.rt"],
+        &[],
+        &["Tamper-evident relative to the chain, not a signature; concurrent multi-process locking is outside this single-host design."],
+    ));
+    properties.push(property(
+        "fault_injection.simulated_only",
+        "invariants",
+        "TESTED",
+        "All fault scenarios operate only on abstract Twin values and emit simulated_only=true and host_effects=none; unknown scenarios are rejected.",
+        "app/src/faults.rt; Rattle tests.",
+        &["app/src/faults.rt"],
+        &[],
+        &["Real fault injection into kernel, devices, files or network is not implemented by design."],
+    ));
+    properties.push(property(
+        "causal.descriptive_not_causal",
+        "invariants",
+        "TESTED",
+        "Correlation, anomaly detection and hypotheses are descriptive; every hypothesis is SPECULATIVE with causal_claim=not_established.",
+        "app/src/causal.rt; Rattle tests.",
+        &["app/src/causal.rt"],
+        &[],
+        &["No causal effect is identified or proved."],
+    ));
+    properties.push(property(
+        "twin.physical_validity",
+        "twin",
+        "UNVERIFIED",
+        "The Digital Twin prediction accurately describes physical host behavior beyond the measured workload, host and session.",
+        "Generalization claim.",
+        &[],
+        &[],
+        &["Not established by tests or proofs; single-host, workload-specific evidence only."],
+    ));
+    properties.push(property(
+        "observation.physical_truth",
+        "validation",
+        "UNVERIFIED",
+        "Observed /proc and /sys values truthfully represent the physical hardware and are not manipulated.",
+        "Linux kernel, firmware, drivers and sensors.",
+        &[],
+        &[],
+        &["Kernel/firmware/sensor authenticity is outside LATTICE's trust boundary."],
+    ));
+    properties.push(property(
+        "causality.claims",
+        "invariants",
+        "UNVERIFIED",
+        "An observed anomaly or correlation is caused by a specific host or workload factor.",
+        "Causal claims.",
+        &[],
+        &[],
+        &["No causal mechanism is established; hypotheses require controlled experiments."],
+    ));
+    properties.push(property(
+        "application.whole_program_proof",
+        "invariants",
+        "UNVERIFIED",
+        "The whole LATTICE terminal application, observer, storage, report renderer and CLI are functionally proved.",
+        "Entire application.",
+        &[],
+        &[],
+        &["Only enumerated core contracts are PROVED; the application uses Rattle's Rust dialect safety verdict plus tests."],
+    ));
+    properties.push(property(
+        "assumption.host_environment",
+        "validation",
+        "ASSUMED",
+        "The Fedora Linux x86_64 host, kernel, /proc and /sys sources are available and behave as documented.",
+        "Operating environment.",
+        &[],
+        &["Readable /proc and /sys; x86_64 Linux target; host not under adversarial kernel manipulation."],
+        &[],
+    ));
+    properties.push(property(
+        "assumption.toolchain_trust",
+        "invariants",
+        "ASSUMED",
+        "The Rattle/AnTT compiler, proof checker and Bazel toolchain are trusted and not malicious.",
+        "Build and verification toolchain.",
+        &[],
+        &["Rattle/AnTT research preview assumed correct per its own trust model."],
+        &[],
+    ));
+
+    let mut counts = Json::object();
+    for status in ["PROVED", "TESTED", "ASSUMED", "UNVERIFIED", "FAILED"] {
+        let mut count: u64 = 0;
+        for item in &properties {
+            if item.get_str("status") == Some(status) {
+                count += 1;
+            }
+        }
+        counts.put(status, Json::u(count));
+    }
+    let cert_summary = match certificate {
+        Some(cert) => Json::from_entries(vec![
+            ("present", Json::b(true)),
+            ("schema_version", cert.get("schema_version").cloned().unwrap_or(Json::Null)),
+            ("generated_at_utc", cert.get("generated_at_utc").cloned().unwrap_or(Json::Null)),
+            ("core_build_exit_code", cert.get("core_build_exit_code").cloned().unwrap_or(Json::Null)),
+            ("consistent_with_current_core", Json::b(consistent)),
+            ("reason", Json::s(reason)),
+        ]),
+        None => Json::from_entries(vec![
+            ("present", Json::b(false)),
+            ("consistent_with_current_core", Json::b(false)),
+            ("reason", Json::s(reason)),
+        ]),
+    };
+    Json::from_entries(vec![
+        ("schema_version", Json::s(INVENTORY_SCHEMA)),
+        ("generated_at_utc", Json::s(&time::utc_now())),
+        ("statuses", strings_to_json(&["PROVED", "TESTED", "ASSUMED", "UNVERIFIED", "FAILED"])),
+        ("categories", strings_to_json(&["validation", "invariants", "buffers", "parsers", "serialization", "data_structures", "arithmetic", "intervals", "integrity", "twin", "experiments"])),
+        ("core_contract_summary", contracts.clone()),
+        ("certificate", cert_summary),
+        ("counts", counts),
+        ("properties", Json::Arr(properties)),
+        ("scope_note", Json::s("PROVED applies only to the enumerated core contracts when the certificate matches current source and records a passing Rattle/AnTT build. Application modules are TESTED. No whole-program proof is claimed.")),
+    ])
+}
+
+/// Build the current property registry for a project root.
+pub fn registry(project_root: &str) -> Result<Json, String> {
+    let core_path = util::path_join(&util::path_join(&util::path_join(project_root, "core"), "src"), "lib.rt");
+    let source = match std::fs::read_to_string(&core_path) {
+        Ok(text) => text,
+        Err(error) => return Err(format!("cannot read core source {}: {}", core_path, error)),
+    };
+    let contracts = parse_core_contracts(&source);
+    let certificate = load_certificate(project_root);
+    let (consistent, reason, cert_opt) = certificate_consistency(&certificate, &contracts);
+    Ok(build_registry(&contracts, consistent, &reason, &cert_opt))
+}
+
+/// Verify the certificate against current core source and listed evidence files.
+pub fn verify_certificate(project_root: &str) -> Json {
+    let mut errors: Vec<Json> = Vec::new();
+    let mut checked_files: u64 = 0;
+    let cert = match load_certificate(project_root) {
+        Ok(value) => value,
+        Err(error) => {
+            errors.push(Json::s(&error));
+            return Json::from_entries(vec![
+                ("ok", Json::b(false)),
+                ("checked_files", Json::u(0)),
+                ("errors", Json::Arr(errors)),
+                ("note", Json::s("Certificate verification failed: certificate is missing or unreadable.")),
+            ]);
+        }
+    };
+    let cert_hash = integrity::hash_document_hex(&cert);
+    let cert_file_sha = match std::fs::read(&certificate_path(project_root)) {
+        Ok(bytes) => sha256::sha256_hex(&bytes),
+        Err(_) => String::new(),
+    };
+    if cert.get_str("schema_version") != Some(CERTIFICATE_SCHEMA) {
+        errors.push(Json::s("unsupported certificate schema_version"));
+    }
+    let core_path = util::path_join(&util::path_join(&util::path_join(project_root, "core"), "src"), "lib.rt");
+    match std::fs::read_to_string(&core_path) {
+        Ok(source) => {
+            let contracts = parse_core_contracts(&source);
+            if cert.get_u64("core_contract_function_count") != contracts.get_u64("contract_function_count") {
+                errors.push(Json::s("certificate core_contract_function_count does not match current core source"));
+            }
+            if cert.get_u64("core_ensures_clause_count") != contracts.get_u64("ensures_clause_count") {
+                errors.push(Json::s("certificate core_ensures_clause_count does not match current core source"));
+            }
+            if cert.get_u64("core_build_exit_code") != Some(0) {
+                errors.push(Json::s("certificate does not record a successful core build"));
+            }
+        }
+        Err(error) => errors.push(Json::s(&format!("cannot read core source: {}", error))),
+    }
+    // Verify listed evidence and source hash entries against actual bytes.
+    for group in ["evidence_files", "source_files"] {
+        if let Some(items) = cert.get_array(group) {
+            for item in items {
+                let Some(rel) = item.get_str("path") else {
+                    errors.push(Json::s(&format!("{} entry without path", group)));
+                    continue;
+                };
+                let Some(expected_sha) = item.get_str("sha256") else {
+                    errors.push(Json::s(&format!("{} entry {} without sha256", group, rel)));
+                    continue;
+                };
+                let Some(expected_bytes) = item.get_u64("bytes") else {
+                    errors.push(Json::s(&format!("{} entry {} without bytes", group, rel)));
+                    continue;
+                };
+                if !integrity::safe_relative_name(rel) {
+                    errors.push(Json::s(&format!("unsafe relative path in certificate: {}", rel)));
+                    continue;
+                }
+                let full = util::path_join(project_root, rel);
+                match std::fs::read(&full) {
+                    Ok(data) => {
+                        checked_files += 1;
+                        if data.len() as u64 != expected_bytes {
+                            errors.push(Json::s(&format!("{}: byte count mismatch", rel)));
+                        }
+                        if sha256::sha256_hex(&data) != expected_sha {
+                            errors.push(Json::s(&format!("{}: SHA-256 mismatch", rel)));
+                        }
+                    }
+                    Err(error) => errors.push(Json::s(&format!("{}: cannot read ({})", rel, error))),
+                }
+            }
+        }
+    }
+    Json::from_entries(vec![
+        ("ok", Json::b(errors.is_empty())),
+        ("checked_files", Json::u(checked_files)),
+        ("certificate_hash_sha256", Json::s(&cert_hash)),
+        ("certificate_hash_kind", Json::s("canonical-document-sha256")),
+        ("certificate_file_sha256", Json::s(&cert_file_sha)),
+        ("errors", Json::Arr(errors)),
+        ("note", Json::s("Checks certificate schema, recorded core contract counts against core/src/lib.rt, and hashes of listed evidence/source files. certificate_hash_sha256 is the canonical JSON document hash; certificate_file_sha256 hashes the raw file bytes. Does not re-run the proof checker or sign the certificate.")),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_contract_parser_counts_methods_and_clauses() {
+        let source = "impl Foo {\n    #[total]\n    pub fn bar(self, x: u64) -> u64\n        requires { x > 0 }\n        requires { x < 10 }\n        ensures { result == x }\n    {\n        x\n    }\n}\n\npub fn baz(a: u64) -> u64\n    ensures { result == a }\n{\n    a\n}\n";
+        let parsed = parse_core_contracts(source);
+        assert_eq!(parsed.get_u64("function_count"), Some(2));
+        assert_eq!(parsed.get_u64("contract_function_count"), Some(2));
+        assert_eq!(parsed.get_u64("ensures_clause_count"), Some(2));
+        assert_eq!(parsed.get_u64("requires_clause_count"), Some(2));
+        let functions = parsed.get_array("functions").expect("functions");
+        assert_eq!(functions[0].get_str("name"), Some("Foo::bar"));
+        assert_eq!(functions[0].get_u64("requires_clauses"), Some(2));
+    }
+
+    #[test]
+    fn certificate_verification_distinguishes_document_and_file_hashes() {
+        let base = format!("/tmp/lattice-formal-cert-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(std::fs::create_dir_all(format!("{}/core/src", base)).is_ok());
+        assert!(std::fs::create_dir_all(format!("{}/docs/verification", base)).is_ok());
+        let core_source = "pub fn f(a: u64) -> u64\n    ensures { result == a }\n{\n    a\n}\n";
+        assert!(std::fs::write(format!("{}/core/src/lib.rt", base), core_source).is_ok());
+        let cert = Json::from_entries(vec![
+            ("schema_version", Json::s(CERTIFICATE_SCHEMA)),
+            ("core_contract_function_count", Json::u(1)),
+            ("core_ensures_clause_count", Json::u(1)),
+            ("core_build_exit_code", Json::u(0)),
+        ]);
+        let cert_path = certificate_path(&base);
+        json::save_atomic(&cert_path, &cert).expect("save synthetic certificate");
+        let report = verify_certificate(&base);
+        assert_eq!(report.get_bool("ok"), Some(true));
+        assert_eq!(report.get_str("certificate_hash_kind"), Some("canonical-document-sha256"));
+        let expected_doc_hash = integrity::hash_document_hex(&cert);
+        assert_eq!(report.get_str("certificate_hash_sha256"), Some(expected_doc_hash.as_str()));
+        let raw = std::fs::read(&cert_path).expect("read certificate bytes");
+        let expected_file_hash = sha256::sha256_hex(&raw);
+        assert_eq!(report.get_str("certificate_file_sha256"), Some(expected_file_hash.as_str()));
+        assert_ne!(report.get_str("certificate_hash_sha256"), report.get_str("certificate_file_sha256"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn registry_never_upgrades_application_to_proved() {
+        let source = "pub fn f(a: u64) -> u64\n    ensures { result == a }\n{\n    a\n}\n";
+        let contracts = parse_core_contracts(source);
+        let registry = build_registry(&contracts, false, "synthetic test without certificate", &None);
+        assert_eq!(registry.get_str("schema_version"), Some(INVENTORY_SCHEMA));
+        let properties = registry.get_array("properties").expect("properties");
+        let mut application_proved = 0;
+        for item in properties {
+            let id = item.get_str("property_id").unwrap_or("");
+            if !id.starts_with("core.") && item.get_str("status") == Some("PROVED") {
+                application_proved += 1;
+            }
+        }
+        assert_eq!(application_proved, 0);
+        let counts = registry.get("counts").expect("counts");
+        assert_eq!(counts.get_u64("PROVED"), Some(0));
+        assert_eq!(counts.get_u64("UNVERIFIED"), Some(6));
+    }
+}

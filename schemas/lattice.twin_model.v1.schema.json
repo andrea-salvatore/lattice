@@ -1,0 +1,304 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LATTICE Digital Twin Artifact v1",
+  "description": "Versioned definition of a calibratable linear LCG workload model, with assumptions, validity domain, host context and simulation result obtained from the verified Rattle primitive predict_runtime_ns.",
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+    },
+    "hash_ref": {
+      "type": "object",
+      "required": [
+        "algorithm",
+        "domain",
+        "canonicalization",
+        "bytes",
+        "sha256"
+      ],
+      "properties": {
+        "algorithm": {
+          "const": "sha256"
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "canonicalization": {
+          "type": "string",
+          "minLength": 1
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  },
+  "type": "object",
+  "required": [
+    "schema_version",
+    "model_id",
+    "model_version",
+    "epistemic_class",
+    "created_at_utc",
+    "description",
+    "calibration",
+    "host_context",
+    "assumptions",
+    "validity_domain",
+    "limitations",
+    "model_definition_hash",
+    "simulation"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "lattice.twin_model.v1"
+    },
+    "model_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "model_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32
+    },
+    "epistemic_class": {
+      "const": "SIMULATED"
+    },
+    "created_at_utc": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1
+    },
+    "calibration": {
+      "type": "object",
+      "required": [
+        "method",
+        "work_units",
+        "observed_cpu_time_ns",
+        "cost_ps_per_unit",
+        "calibration_result_hash",
+        "note"
+      ],
+      "properties": {
+        "method": {
+          "type": "string",
+          "minLength": 1
+        },
+        "work_units": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000000
+        },
+        "observed_cpu_time_ns": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cost_ps_per_unit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000000
+        },
+        "calibration_result_hash": {
+          "$ref": "#/$defs/hash_ref"
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    },
+    "host_context": {
+      "type": "object",
+      "required": [
+        "capture_id",
+        "capture_hash",
+        "system_id",
+        "cpu_model",
+        "physical_cores",
+        "processor_records",
+        "caches_bytes",
+        "kernel_release",
+        "os_release",
+        "observed_at_utc"
+      ],
+      "properties": {
+        "capture_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capture_hash": {
+          "$ref": "#/$defs/hash_ref"
+        },
+        "system_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cpu_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "physical_cores": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "processor_records": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "caches_bytes": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        },
+        "kernel_release": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "os_release": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observed_at_utc": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "assumptions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "validity_domain": {
+      "type": "object",
+      "required": [
+        "work_units_min",
+        "work_units_max",
+        "cost_ps_per_unit_min",
+        "cost_ps_per_unit_max",
+        "scope"
+      ],
+      "properties": {
+        "work_units_min": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "work_units_max": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cost_ps_per_unit_min": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cost_ps_per_unit_max": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "model_definition_hash": {
+      "$ref": "#/$defs/hash_ref"
+    },
+    "simulation": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "epistemic_class",
+        "target_work_units",
+        "predicted_cpu_time_ns",
+        "computed_by",
+        "core_version",
+        "formula",
+        "input_cost_ps_per_unit",
+        "model_definition_hash",
+        "note"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "lattice.twin_simulation.v1"
+        },
+        "epistemic_class": {
+          "const": "SIMULATED"
+        },
+        "target_work_units": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000000
+        },
+        "predicted_cpu_time_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "computed_by": {
+          "type": "string",
+          "minLength": 1
+        },
+        "core_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "formula": {
+          "type": "string",
+          "minLength": 1
+        },
+        "input_cost_ps_per_unit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000000
+        },
+        "model_definition_hash": {
+          "$ref": "#/$defs/hash_ref"
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,759 @@
+#![dialect(Rust)]
+
+//! Digital Twin workflows, Experiment Laboratory and simulated-only Fault
+//! Injection Laboratory commands. All arithmetic goes through the Rattle
+//! services and verified core; domain availability is never fabricated.
+
+use crate::cli_common::*;
+use crate::config;
+use crate::experiments;
+use crate::faults;
+use crate::json::Json;
+use crate::observer;
+use crate::storage;
+use crate::twin;
+use crate::util;
+use crate::workloads;
+
+fn opt_opt_text(value: Option<&Json>) -> String {
+    opt_text(value)
+}
+
+fn latest_id_text(value: &Json) -> String {
+    match value {
+        Json::Str(text) => text.clone(),
+        _ => String::from("none"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Digital Twin
+// ---------------------------------------------------------------------------
+
+pub fn cmd_twin(args: &[String]) -> u8 {
+    let position = positionals(args, &["--iterations", "--seed", "--session", "--model", "--target", "--targets", "--simulation", "--observed-ns", "--tolerance-ppm", "--runs"]);
+    let sub = if position.is_empty() { "status" } else { position[0].as_str() };
+    match sub {
+        "status" => twin_status(args),
+        "calibrate" => twin_calibrate(args),
+        "simulate" => twin_simulate(args),
+        "validate" => twin_validate(args),
+        "what-if" | "whatif" => twin_what_if(args),
+        _ => usage_error(&format!("unknown twin subcommand '{}' (use status|calibrate|simulate|validate|what-if)", sub)),
+    }
+}
+
+fn twin_status(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let root = match ensure_store() {
+        Ok(value) => value,
+        Err(error) => return print_json_error("twin status", error),
+    };
+    let models = storage::list_ids(&root, "models").unwrap_or_else(|_| Vec::new());
+    let simulations = storage::list_ids(&root, "simulations").unwrap_or_else(|_| Vec::new());
+    let comparisons = storage::list_ids(&root, "comparisons").unwrap_or_else(|_| Vec::new());
+    let mut latest_model_json = Json::Null;
+    let mut latest_model_id = Json::Null;
+    if !models.is_empty() {
+        let id = models[models.len() - 1].clone();
+        if let Ok(wrapper) = storage::load_record(&root, "models", &id) {
+            latest_model_id = Json::s(&id);
+            latest_model_json = unwrap_record(&wrapper);
+        }
+    }
+    let mut latest_sim_json = Json::Null;
+    let mut latest_sim_id = Json::Null;
+    if !simulations.is_empty() {
+        let id = simulations[simulations.len() - 1].clone();
+        if let Ok(wrapper) = storage::load_record(&root, "simulations", &id) {
+            latest_sim_id = Json::s(&id);
+            latest_sim_json = unwrap_record(&wrapper);
+        }
+    }
+    let doc = Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.twin.status.v1")),
+        ("store_root", Json::s(&root)),
+        ("model_count", Json::u(models.len() as u64)),
+        ("simulation_count", Json::u(simulations.len() as u64)),
+        ("comparison_count", Json::u(comparisons.len() as u64)),
+        ("latest_model_record_id", latest_model_id.clone()),
+        ("latest_simulation_record_id", latest_sim_id.clone()),
+        ("latest_model", latest_model_json.clone()),
+        ("latest_simulation", latest_sim_json.clone()),
+        ("epistemic_note", Json::s("Twin predictions are SIMULATED. General accuracy is UNVERIFIED; calibration is single-host and workload-specific.")),
+    ]);
+    if json_flag {
+        println!("{}", doc.stringify());
+        return EXIT_OK;
+    }
+    println!("DIGITAL TWIN STATUS");
+    println!("Store root        : {}", root);
+    println!("Calibrated models : {}", models.len());
+    println!("Simulations       : {}", simulations.len());
+    println!("Validations       : {}", comparisons.len());
+    if latest_model_json.is_null() {
+        println!("Latest model      : none (run 'lattice twin calibrate')");
+    } else {
+        let cpu = latest_model_json.get("domains").and_then(|d| d.get("cpu")).cloned().unwrap_or_else(Json::object);
+        let params = cpu.get("parameters").cloned().unwrap_or_else(Json::object);
+        println!("Latest model      : {} ({})", latest_id_text(&latest_model_id), opt_text(latest_model_json.get("model_version")));
+        println!("  model id        : {}", opt_text(latest_model_json.get("model_id")));
+        println!("  calibrated cost : {} ps/unit", opt_text(params.get("cost_ps_per_unit")));
+        println!("  model hash      : {}", hash_prefix(&latest_model_json));
+    }
+    if latest_sim_json.is_null() {
+        println!("Latest simulation : none (run 'lattice twin simulate')");
+    } else {
+        println!("Latest simulation : {}", latest_id_text(&latest_sim_id));
+        println!("  target units    : {}", opt_text(latest_sim_json.get("target_work_units")));
+        println!("  predicted CPU   : {} ns (SIMULATED)", opt_text(latest_sim_json.get("predicted_cpu_time_ns")));
+    }
+    println!("Note: SIMULATED predictions, not observations. General model accuracy is UNVERIFIED.");
+    EXIT_OK
+}
+
+fn twin_calibrate(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let cfg = config::load();
+    let iterations = match opt_u64(args, "--iterations") {
+        Ok(Some(value)) => value,
+        Ok(None) => cfg.get_u64("calibration_iterations").unwrap_or(500_000),
+        Err(error) => return usage_error(&error),
+    };
+    let seed = match opt_u64(args, "--seed") {
+        Ok(Some(value)) => value,
+        Ok(None) => 20261228u64,
+        Err(error) => return usage_error(&error),
+    };
+    let root = match ensure_store() {
+        Ok(value) => value,
+        Err(error) => return print_json_error("twin calibrate", error),
+    };
+    let session_probe = storage::new_id("calibration");
+    let capture = observer::capture(&session_probe);
+    let host_id = capture.get_str("system_id").map(String::from);
+    let explicit_session = opt_value(args, "--session");
+    let session_id = match resolve_session(&root, explicit_session.as_deref(), "Twin calibration", host_id.as_deref()) {
+        Ok(id) => id,
+        Err(error) => return print_json_error("twin calibrate session", error),
+    };
+    let workload = match workloads::run_cpu(iterations, seed) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("twin calibrate workload", error),
+    };
+    let Some(cpu_ns) = workload.get_u64("cpu_time_ns") else {
+        return fail("calibration workload did not report process CPU time");
+    };
+    if cpu_ns == 0 {
+        return fail("calibration workload reported zero CPU time; refusing calibration");
+    }
+    let points = Json::Arr(vec![Json::from_entries(vec![
+        ("work_units", Json::u(iterations)),
+        ("cpu_time_ns", Json::u(cpu_ns)),
+    ])]);
+    let calibration = match twin::fit_cpu_calibration(&points) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("twin calibrate fit", error),
+    };
+    let model = match twin::build_model(&capture, &calibration, &workload) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("twin calibrate model", error),
+    };
+    if let Err(error) = storage::record_snapshot(&root, &session_id, &capture) {
+        eprintln!("warning: snapshot not stored: {}", error);
+    }
+    let record = match storage::record_artifact(&root, "models", "model", &session_id, &format!("Twin calibration ({} iterations)", iterations), &model) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("twin calibrate store", error),
+    };
+    let record_id = record.get_str("record_id").unwrap_or("").to_string();
+    let output = Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.twin.calibrate_result.v2")),
+        ("session_id", Json::s(&session_id)),
+        ("model_record_id", Json::s(&record_id)),
+        ("model", model.clone()),
+        ("calibration", calibration.clone()),
+        ("calibration_workload", workload.clone()),
+        ("epistemic_note", Json::s("Calibration uses OBSERVED process CPU time for a bounded deterministic workload. Model extrapolation is SIMULATED and general accuracy is UNVERIFIED.")),
+    ]);
+    if json_flag {
+        println!("{}", output.stringify());
+        return EXIT_OK;
+    }
+    println!("DIGITAL TWIN CALIBRATION");
+    println!("Session ID       : {}", session_id);
+    println!("Model record ID  : {}", record_id);
+    println!("Workload          : {} iterations, observed CPU {} ns", iterations, cpu_ns);
+    println!("Calibrated cost  : {} ps/iteration", opt_text(calibration.get("cost_ps_per_unit")));
+    println!("Model version    : {} (hash {})", opt_text(model.get("model_version")), hash_prefix(&model));
+    println!("Stored snapshot and model in Rattle-native storage.");
+    println!("Epistemic: calibration points OBSERVED; resulting prediction SIMULATED; general accuracy UNVERIFIED.");
+    EXIT_OK
+}
+
+fn twin_simulate(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let cfg = config::load();
+    let root = match ensure_store() {
+        Ok(value) => value,
+        Err(error) => return print_json_error("twin simulate", error),
+    };
+    let model_spec = opt_value(args, "--model");
+    let (model_source, model) = match model_spec {
+        Some(spec) => match load_record_or_file(&spec, "models", &root) {
+            Ok((id, doc)) => (id, doc),
+            Err(error) => return print_json_error("twin simulate model", error),
+        },
+        None => match latest_record(&root, "models") {
+            Ok(Some((id, wrapper))) => (id, unwrap_record(&wrapper)),
+            Ok(None) => return fail("no calibrated Twin model stored; run 'lattice twin calibrate' first or pass --model <record-id|path>"),
+            Err(error) => return print_json_error("twin simulate model", error),
+        },
+    };
+    let target = match opt_u64(args, "--target") {
+        Ok(Some(value)) => value,
+        Ok(None) => cfg.get_u64("target_iterations").unwrap_or(2_000_000),
+        Err(error) => return usage_error(&error),
+    };
+    let simulation = match twin::simulate(&model, target) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("twin simulate", error),
+    };
+    let explicit_session = opt_value(args, "--session");
+    let session_id = match resolve_session(&root, explicit_session.as_deref(), "Twin simulation", None) {
+        Ok(id) => id,
+        Err(error) => return print_json_error("twin simulate session", error),
+    };
+    let record = match storage::record_artifact(&root, "simulations", "simulation", &session_id, &format!("Twin simulation ({} units)", target), &simulation) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("twin simulate store", error),
+    };
+    let record_id = record.get_str("record_id").unwrap_or("").to_string();
+    let output = Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.twin.simulate_result.v2")),
+        ("session_id", Json::s(&session_id)),
+        ("simulation_record_id", Json::s(&record_id)),
+        ("model_source", Json::s(&model_source)),
+        ("simulation", simulation.clone()),
+    ]);
+    if json_flag {
+        println!("{}", output.stringify());
+        return EXIT_OK;
+    }
+    println!("DIGITAL TWIN SIMULATION (SIMULATED, not observed)");
+    println!("Model source        : {}", model_source);
+    println!("Session ID          : {}", session_id);
+    println!("Simulation record   : {}", record_id);
+    println!("Target work units   : {}", target);
+    println!("Cost                : {} ps/unit", opt_text(simulation.get("cost_ps_per_unit")));
+    println!("Predicted CPU time  : {} ns", opt_text(simulation.get("predicted_cpu_time_ns")));
+    println!("Computed by         : {}", opt_text(simulation.get("computed_by")));
+    println!("Epistemic           : {}", opt_text(simulation.get("epistemic_class")));
+    EXIT_OK
+}
+
+fn twin_validate(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let cfg = config::load();
+    let root = match ensure_store() {
+        Ok(value) => value,
+        Err(error) => return print_json_error("twin validate", error),
+    };
+    let sim_spec = opt_value(args, "--simulation");
+    let (simulation_source, simulation) = match sim_spec {
+        Some(spec) => match load_record_or_file(&spec, "simulations", &root) {
+            Ok((id, doc)) => (id, doc),
+            Err(error) => return print_json_error("twin validate simulation", error),
+        },
+        None => match latest_record(&root, "simulations") {
+            Ok(Some((id, wrapper))) => (id, unwrap_record(&wrapper)),
+            Ok(None) => return fail("no stored Twin simulation; run 'lattice twin simulate' or pass --simulation <record-id|path>"),
+            Err(error) => return print_json_error("twin validate simulation", error),
+        },
+    };
+    let tolerance = match opt_u64(args, "--tolerance-ppm") {
+        Ok(Some(value)) => value,
+        Ok(None) => cfg.get_u64("tolerance_ppm").unwrap_or(200_000),
+        Err(error) => return usage_error(&error),
+    };
+    let observed_ns: u64;
+    let mut observed_source = String::from("user_provided");
+    if has_flag(args, "--run") {
+        let iterations = match opt_u64(args, "--iterations") {
+            Ok(Some(value)) => value,
+            Ok(None) => simulation.get_u64("target_work_units").unwrap_or(cfg.get_u64("target_iterations").unwrap_or(2_000_000)),
+            Err(error) => return usage_error(&error),
+        };
+        let workload = match workloads::run_cpu(iterations, 20261228u64) {
+            Ok(value) => value,
+            Err(error) => return print_json_error("twin validate workload", error),
+        };
+        match workload.get_u64("cpu_time_ns") {
+            Some(value) if value > 0 => {
+                observed_ns = value;
+                observed_source = format!("OBSERVED run_cpu({} iterations)", iterations);
+            }
+            _ => return fail("validation workload did not report positive process CPU time"),
+        }
+    } else {
+        match opt_u64(args, "--observed-ns") {
+            Ok(Some(value)) => observed_ns = value,
+            Ok(None) => return usage_error("twin validate requires --run or --observed-ns <ns>"),
+            Err(error) => return usage_error(&error),
+        }
+    }
+    let validation = match twin::validate_simulation(&simulation, observed_ns, tolerance) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("twin validate", error),
+    };
+    let explicit_session = opt_value(args, "--session");
+    let session_id = match resolve_session(&root, explicit_session.as_deref(), "Twin validation", None) {
+        Ok(id) => id,
+        Err(error) => return print_json_error("twin validate session", error),
+    };
+    let record = match storage::record_artifact(&root, "comparisons", "validation", &session_id, "Twin validation", &validation) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("twin validate store", error),
+    };
+    let record_id = record.get_str("record_id").unwrap_or("").to_string();
+    let output = Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.twin.validate_result.v2")),
+        ("session_id", Json::s(&session_id)),
+        ("validation_record_id", Json::s(&record_id)),
+        ("simulation_source", Json::s(&simulation_source)),
+        ("observed_source", Json::s(&observed_source)),
+        ("validation", validation.clone()),
+    ]);
+    if json_flag {
+        println!("{}", output.stringify());
+        return EXIT_OK;
+    }
+    println!("DIGITAL TWIN VALIDATION (DERIVED from SIMULATED prediction + OBSERVED time)");
+    println!("Simulation source   : {}", simulation_source);
+    println!("Observed source     : {}", observed_source);
+    println!("Session ID          : {}", session_id);
+    println!("Validation record   : {}", record_id);
+    println!("Predicted CPU time  : {} ns", opt_text(validation.get("predicted_cpu_time_ns")));
+    println!("Observed CPU time   : {} ns", opt_text(validation.get("observed_cpu_time_ns")));
+    println!("Relative error      : {} ppm", opt_text(validation.get("relative_error_ppm")));
+    println!("Tolerance           : {} ppm", opt_text(validation.get("tolerance_ppm")));
+    println!("Outcome             : {}", opt_text(validation.get("status")));
+    println!("Scope note          : applies only to this workload, session and host; tolerance is an engineering criterion, not a physical law.");
+    EXIT_OK
+}
+
+fn twin_what_if(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let root = match ensure_store() {
+        Ok(value) => value,
+        Err(error) => return print_json_error("twin what-if", error),
+    };
+    let model_spec = opt_value(args, "--model");
+    let model = match model_spec {
+        Some(spec) => match load_record_or_file(&spec, "models", &root) {
+            Ok((_id, doc)) => doc,
+            Err(error) => return print_json_error("twin what-if model", error),
+        },
+        None => match latest_record(&root, "models") {
+            Ok(Some((_id, wrapper))) => unwrap_record(&wrapper),
+            Ok(None) => return fail("no calibrated Twin model stored; run 'lattice twin calibrate' first"),
+            Err(error) => return print_json_error("twin what-if model", error),
+        },
+    };
+    let targets_text = match opt_value(args, "--targets") {
+        Some(value) => value,
+        None => match opt_u64(args, "--target") {
+            Ok(Some(single)) => format!("{}", single),
+            Ok(None) => return usage_error("twin what-if requires --targets N,N,... or --target N"),
+            Err(error) => return usage_error(&error),
+        },
+    };
+    let mut targets: Vec<u64> = Vec::new();
+    for part in targets_text.split(',') {
+        match util::parse_u64(part) {
+            Some(value) if value > 0 => targets.push(value),
+            _ => return usage_error(&format!("invalid target in --targets: '{}'", part)),
+        }
+    }
+    if targets.is_empty() || targets.len() > 32 {
+        return usage_error("--targets accepts 1..=32 positive integers");
+    }
+    let result = match twin::what_if(&model, &targets) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("twin what-if", error),
+    };
+    if json_flag {
+        println!("{}", result.stringify());
+        return EXIT_OK;
+    }
+    println!("DIGITAL TWIN WHAT-IF (SIMULATED predictions)");
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    if let Some(items) = result.get_array("results") {
+        for item in items {
+            rows.push(vec![
+                opt_text(item.get("target_work_units")),
+                opt_text(item.get("cost_ps_per_unit")),
+                opt_text(item.get("predicted_cpu_time_ns")),
+                opt_text(item.get("epistemic_class")),
+            ]);
+        }
+    }
+    print_table(&["Target units", "Cost ps/unit", "Predicted ns", "Epistemic"], &[14, 14, 16, 12], &rows);
+    EXIT_OK
+}
+
+// ---------------------------------------------------------------------------
+// Experiment Laboratory
+// ---------------------------------------------------------------------------
+
+pub fn cmd_experiments(args: &[String]) -> u8 {
+    let position = positionals(args, &["--objective", "--kind", "--units", "--seed", "--tolerance-ppm", "--session"]);
+    let sub = if position.is_empty() { "list" } else { position[0].as_str() };
+    match sub {
+        "run" => experiment_run(args),
+        "list" => experiment_list(args),
+        "show" => experiment_show(args),
+        "compare" => experiment_compare(args),
+        _ => usage_error(&format!("unknown experiments subcommand '{}' (use run|list|show|compare)", sub)),
+    }
+}
+
+fn experiment_default_units(kind: &str, cfg: &Json) -> u64 {
+    match kind {
+        "cpu" | "cpu_integer_lcg" | "concurrent" | "concurrent_cpu_lcg" => cfg.get_u64("default_workload_units").unwrap_or(100_000),
+        "memory" | "memory_touch" => 8,
+        "storage" | "storage_temp_file" => 4,
+        "network" | "network_loopback_udp" => 100,
+        _ => 1,
+    }
+}
+
+fn experiment_run(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let cfg = config::load();
+    let root = match ensure_store() {
+        Ok(value) => value,
+        Err(error) => return print_json_error("experiments run", error),
+    };
+    let objective = opt_value(args, "--objective").unwrap_or_else(|| String::from("bounded single-host experiment"));
+    let kind = opt_value(args, "--kind").unwrap_or_else(|| cfg.get_str("default_workload").unwrap_or("cpu").to_string());
+    let units = match opt_u64(args, "--units") {
+        Ok(Some(value)) => value,
+        Ok(None) => experiment_default_units(&kind, &cfg),
+        Err(error) => return usage_error(&error),
+    };
+    let seed = match opt_u64(args, "--seed") {
+        Ok(Some(value)) => value,
+        Ok(None) => 20261228u64,
+        Err(error) => return usage_error(&error),
+    };
+    let tolerance = match opt_u64(args, "--tolerance-ppm") {
+        Ok(Some(value)) => value,
+        Ok(None) => cfg.get_u64("tolerance_ppm").unwrap_or(200_000),
+        Err(error) => return usage_error(&error),
+    };
+    let intensive = has_flag(args, "--intensive") || has_flag(args, "--allow-intensive");
+    let explicit_session = opt_value(args, "--session");
+    let session_id = match resolve_session(&root, explicit_session.as_deref(), "Experiment Laboratory", None) {
+        Ok(id) => id,
+        Err(error) => return print_json_error("experiments run session", error),
+    };
+    let doc = match experiments::run_experiment(&root, Some(&session_id), &objective, &kind, units, seed, tolerance, intensive) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("experiments run", error),
+    };
+    if json_flag {
+        println!("{}", doc.stringify());
+        return EXIT_OK;
+    }
+    let work = doc.get("workload_result").cloned().unwrap_or_else(Json::object);
+    let derivation = doc.get("counter_derivation").cloned().unwrap_or_else(Json::object);
+    println!("EXPERIMENT LABORATORY - completed");
+    println!("Session ID         : {}", session_id);
+    println!("Experiment record  : {}", opt_text(doc.get("experiment_record_id")));
+    println!("Objective          : {}", objective);
+    println!("Workload           : {} ({})", opt_text(work.get("workload")), opt_text(work.get("availability")));
+    if let Some(reason) = work.get_str("reason") {
+        println!("Unavailable reason : {}", reason);
+    }
+    println!("Units              : {}", units);
+    println!("Process CPU time   : {} ns", opt_text(work.get("cpu_time_ns")));
+    println!("Wall time          : {} ns", opt_text(work.get("wall_time_ns")));
+    println!("Experiment window  : {} ns", opt_text(doc.get("duration_ns")));
+    println!("Host busy delta    : {} ppm (status {})", opt_text(derivation.get("host_busy_ppm_during_window")), opt_text(derivation.get("status")));
+    println!("Status / epistemic : {} / {}", opt_text(doc.get("status")), opt_text(doc.get("epistemic_class")));
+    println!("Note: measurements are OBSERVED; host-wide counters include all processes; no causal claim is made.");
+    EXIT_OK
+}
+
+fn experiment_list(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let root = match ensure_store() {
+        Ok(value) => value,
+        Err(error) => return print_json_error("experiments list", error),
+    };
+    let records = match storage::list_records(&root, "experiments") {
+        Ok(value) => value,
+        Err(error) => return print_json_error("experiments list", error),
+    };
+    if json_flag {
+        println!("{}", Json::Arr(records).stringify());
+        return EXIT_OK;
+    }
+    if records.is_empty() {
+        println!("No experiments recorded yet. Run 'lattice experiments run --kind cpu --units 100000'.");
+        return EXIT_OK;
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for wrapper in &records {
+        let inner = unwrap_record(wrapper);
+        let work = inner.get("workload_result").cloned().unwrap_or_else(Json::object);
+        rows.push(vec![
+            opt_text(wrapper.get("record_id")),
+            opt_text(inner.get("kind")),
+            opt_text(work.get("units")),
+            opt_text(inner.get("status")),
+            opt_text(work.get("cpu_time_ns")),
+            opt_text(inner.get("duration_ns")),
+            opt_text(inner.get("created_at_utc")),
+        ]);
+    }
+    println!("EXPERIMENT LABORATORY - stored experiments");
+    print_table(&["Record ID", "Kind", "Units", "Status", "CPU ns", "Window ns", "Created (UTC)"], &[44, 12, 10, 12, 14, 14, 29], &rows);
+    EXIT_OK
+}
+
+fn experiment_show(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let position = positionals(args, &[]);
+    if position.len() < 2 {
+        return usage_error("experiments show requires a record id");
+    }
+    let root = match ensure_store() {
+        Ok(value) => value,
+        Err(error) => return print_json_error("experiments show", error),
+    };
+    let record_id = &position[1];
+    match storage::load_record(&root, "experiments", record_id) {
+        Ok(wrapper) => {
+            if json_flag {
+                println!("{}", wrapper.stringify());
+            } else {
+                println!("EXPERIMENT RECORD {}", record_id);
+                let inner = unwrap_record(&wrapper);
+                let work = inner.get("workload_result").cloned().unwrap_or_else(Json::object);
+                println!("Session ID       : {}", opt_text(wrapper.get("session_id")));
+                println!("Objective        : {}", opt_text(inner.get("objective")));
+                println!("Kind / units     : {} / {}", opt_text(inner.get("kind")), opt_text(work.get("units")));
+                println!("Status           : {}", opt_text(inner.get("status")));
+                println!("CPU time ns      : {}", opt_text(work.get("cpu_time_ns")));
+                println!("Duration ns      : {}", opt_text(inner.get("duration_ns")));
+                println!("Workload record  : {}", opt_text(inner.get("workload_record_id")));
+                println!("Experiment record: {}", opt_text(inner.get("experiment_record_id")));
+            }
+            EXIT_OK
+        }
+        Err(error) => print_json_error("experiments show", error),
+    }
+}
+
+fn experiment_compare(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let position = positionals(args, &[]);
+    if position.len() < 3 {
+        return usage_error("experiments compare requires <baseline_record_id> <candidate_record_id>");
+    }
+    let root = match ensure_store() {
+        Ok(value) => value,
+        Err(error) => return print_json_error("experiments compare", error),
+    };
+    let baseline = match storage::load_record(&root, "experiments", &position[1]) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("experiments compare baseline", error),
+    };
+    let candidate = match storage::load_record(&root, "experiments", &position[2]) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("experiments compare candidate", error),
+    };
+    let comparison = match experiments::compare_experiments(&baseline, &candidate) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("experiments compare", error),
+    };
+    let session_opt = baseline.get_str("session_id").filter(|s| !s.is_empty()).map(String::from);
+    let mut record_id: Option<String> = None;
+    let mut store_error: Option<String> = None;
+    if comparison.get_str("status") == Some("COMPARED") {
+        match resolve_session(&root, session_opt.as_deref(), "Experiment comparison", None) {
+            Ok(sid) => match storage::record_artifact(&root, "comparisons", "comparison", &sid, "Experiment comparison", &comparison) {
+                Ok(record) => record_id = record.get_str("record_id").map(String::from),
+                Err(error) => store_error = Some(error),
+            },
+            Err(error) => store_error = Some(error),
+        }
+    }
+    let mut output = comparison.clone();
+    output.put("comparison_record_id", match record_id.clone() { Some(id) => Json::s(&id), None => Json::Null });
+    if json_flag {
+        println!("{}", output.stringify());
+        return EXIT_OK;
+    }
+    println!("EXPERIMENT COMPARISON (DERIVED, descriptive only)");
+    println!("Baseline           : {}", position[1]);
+    println!("Candidate          : {}", position[2]);
+    println!("Status             : {}", opt_text(comparison.get("status")));
+    if let Some(reason) = comparison.get_str("reason") {
+        println!("Reason             : {}", reason);
+    }
+    if comparison.get_str("status") == Some("COMPARED") {
+        println!("Metric             : {}", opt_text(comparison.get("metric")));
+        println!("Baseline value     : {} ns", opt_text(comparison.get("baseline_value")));
+        println!("Candidate value    : {} ns", opt_text(comparison.get("candidate_value")));
+        println!("Relative change    : {} ppm", opt_text(comparison.get("relative_change_ppm")));
+        println!("Causal interpretation: none");
+        println!("Note               : differences may reflect load, frequency or thermal state; no causation established.");
+    }
+    if let Some(id) = record_id {
+        println!("Comparison record  : {}", id);
+    }
+    if let Some(error) = store_error {
+        eprintln!("warning: comparison not stored: {}", error);
+    }
+    EXIT_OK
+}
+
+// ---------------------------------------------------------------------------
+// Simulated-only Fault Injection Laboratory
+// ---------------------------------------------------------------------------
+
+pub fn cmd_faults(args: &[String]) -> u8 {
+    let position = positionals(args, &["--scenario", "--magnitude-milli", "--seed", "--simulation", "--predicted-ns", "--session"]);
+    let sub = if position.is_empty() { "list" } else { position[0].as_str() };
+    match sub {
+        "list" => faults_list(args),
+        "simulate" => faults_simulate(args),
+        _ => usage_error(&format!("unknown faults subcommand '{}' (use list|simulate)", sub)),
+    }
+}
+
+fn faults_list(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let catalog = faults::list_scenarios();
+    if json_flag {
+        println!("{}", catalog.stringify());
+        return EXIT_OK;
+    }
+    println!("FAULT INJECTION LABORATORY - SIMULATED ONLY (host_effects: none)");
+    println!("No process, kernel, device, file or network is affected.");
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    if let Some(items) = catalog.get_array("scenarios") {
+        for item in items {
+            rows.push(vec![
+                opt_text(item.get("scenario_id")),
+                opt_text(item.get("affected_domain")),
+                opt_text(item.get("availability")),
+                opt_text(item.get("description")),
+            ]);
+        }
+    }
+    print_table(&["Scenario", "Domain", "Availability", "Description"], &[24, 12, 15, 64], &rows);
+    EXIT_OK
+}
+
+fn faults_simulate(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let cfg = config::load();
+    let root = match ensure_store() {
+        Ok(value) => value,
+        Err(error) => return print_json_error("faults simulate", error),
+    };
+    let scenario = opt_value(args, "--scenario").unwrap_or_else(|| cfg.get_str("fault_scenario").unwrap_or("delay").to_string());
+    let catalog = faults::list_scenarios();
+    let mut scenario_known = false;
+    if let Some(items) = catalog.get_array("scenarios") {
+        for item in items {
+            if item.get_str("scenario_id") == Some(scenario.as_str()) {
+                scenario_known = true;
+            }
+        }
+    }
+    if !scenario_known {
+        return usage_error(&format!("unknown fault scenario '{}' (use 'lattice faults list')", scenario));
+    }
+    let magnitude = match opt_u64(args, "--magnitude-milli") {
+        Ok(Some(value)) => value,
+        Ok(None) => cfg.get_u64("fault_magnitude_milli").unwrap_or(500),
+        Err(error) => return usage_error(&error),
+    };
+    let seed = match opt_u64(args, "--seed") {
+        Ok(Some(value)) => value,
+        Ok(None) => 20261228u64,
+        Err(error) => return usage_error(&error),
+    };
+    let baseline: Json;
+    let baseline_source: String;
+    if let Some(spec) = opt_value(args, "--simulation") {
+        match load_record_or_file(&spec, "simulations", &root) {
+            Ok((id, doc)) => {
+                baseline = doc;
+                baseline_source = id;
+            }
+            Err(error) => return print_json_error("faults simulate baseline", error),
+        }
+    } else if let Ok(Some(predicted)) = opt_u64(args, "--predicted-ns") {
+        baseline = Json::from_entries(vec![
+            ("schema_version", Json::s("lattice.twin_simulation.v2")),
+            ("predicted_cpu_time_ns", Json::u(predicted)),
+            ("source", Json::s("user-supplied SIMULATED baseline value; not an observation")),
+        ]);
+        baseline_source = String::from("--predicted-ns (user supplied)");
+    } else {
+        match latest_record(&root, "simulations") {
+            Ok(Some((id, wrapper))) => {
+                baseline = unwrap_record(&wrapper);
+                baseline_source = format!("latest stored simulation {}", id);
+            }
+            Ok(None) => return fail("no Twin simulation available; run 'lattice twin calibrate' and 'lattice twin simulate', pass --simulation <id|path>, or provide --predicted-ns <ns>"),
+            Err(error) => return print_json_error("faults simulate baseline", error),
+        }
+    }
+    let result = match faults::simulate(&baseline, &scenario, magnitude, seed) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("faults simulate", error),
+    };
+    let explicit_session = opt_value(args, "--session");
+    let session_id = match resolve_session(&root, explicit_session.as_deref(), "Fault Injection Laboratory (simulated only)", None) {
+        Ok(id) => id,
+        Err(error) => return print_json_error("faults simulate session", error),
+    };
+    let record = match storage::record_artifact(&root, "faults", "fault", &session_id, &format!("Simulated fault: {}", scenario), &result) {
+        Ok(value) => value,
+        Err(error) => return print_json_error("faults simulate store", error),
+    };
+    let record_id = record.get_str("record_id").unwrap_or("").to_string();
+    let output = Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.fault.simulate_result.v1")),
+        ("session_id", Json::s(&session_id)),
+        ("fault_record_id", Json::s(&record_id)),
+        ("baseline_source", Json::s(&baseline_source)),
+        ("simulation", result.clone()),
+    ]);
+    if json_flag {
+        println!("{}", output.stringify());
+        return EXIT_OK;
+    }
+    println!("FAULT INJECTION LABORATORY - SIMULATED ONLY");
+    println!("Scenario             : {} ({})", scenario, opt_text(result.get("scenario_description")));
+    println!("Affected domain      : {}", opt_text(result.get("affected_domain")));
+    println!("Baseline source      : {}", baseline_source);
+    println!("Baseline CPU time    : {} ns (SIMULATED)", opt_text(result.get("baseline_predicted_cpu_time_ns")));
+    println!("Projected CPU time   : {} ns", opt_text(result.get("projected_cpu_time_ns")));
+    println!("Projected status     : {}", opt_text(result.get("projected_status")));
+    println!("Effect               : {}", opt_text(result.get("projected_effect")));
+    println!("simulated_only       : {} | host_effects: {} | no_real_fault_injected: {}",
+        opt_text(result.get("simulated_only")),
+        opt_text(result.get("host_effects")),
+        opt_text(result.get("no_real_fault_injected")));
+    println!("Session / record     : {} / {}", session_id, record_id);
+    println!("No real fault was injected. Projected values are SIMULATED, not observations.");
+    EXIT_OK
+}

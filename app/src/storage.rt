@@ -1,0 +1,739 @@
+#![dialect(Rust)]
+
+//! Rattle-native structured-file storage (`lattice.storage.v4`).
+//! Sessions, research entries and artifact records are immutable JSON files;
+//! every mutation appends a SHA-256 hash-chained audit entry. No SQLite, no
+//! Python and no external database process is used. Integrity of the audit
+//! chain is tamper-evident relative to the chain itself, not a signature.
+
+use std::collections::BTreeMap;
+use crate::integrity;
+use crate::json::{self, Json};
+use crate::sha256;
+use crate::time;
+use crate::util;
+
+pub const STORAGE_SCHEMA: &str = "lattice.storage.v4";
+pub const STORAGE_FORMAT: &str = "rattle-native-json-files";
+pub const AUDIT_SCHEMA: &str = "lattice.audit_entry.v4";
+
+pub const COLLECTIONS: &[&str] = &[
+    "hosts", "sessions", "snapshots", "workloads", "experiments", "models",
+    "simulations", "comparisons", "faults", "causal", "research", "reports",
+    "artifacts", "events",
+];
+
+pub fn default_root() -> String {
+    util::path_join(&util::data_root(), "store")
+}
+
+fn valid_collection(collection: &str) -> bool {
+    for item in COLLECTIONS {
+        if *item == collection {
+            return true;
+        }
+    }
+    false
+}
+
+fn valid_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 128 || id == "." || id == ".." {
+        return false;
+    }
+    for ch in id.chars() {
+        if !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.') {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn new_id(prefix: &str) -> String {
+    let stamp = time::utc_compact();
+    let mut material = format!("{}|{}|{}", time::utc_now(), std::process::id(), time::monotonic_ns());
+    for _ in 0..3 {
+        material.push('|');
+        material.push_str(&time::monotonic_ns().to_string());
+    }
+    let digest = sha256::sha256_hex(material.as_bytes());
+    let short = &digest[0..12];
+    let clean_prefix = util::sanitize_token(prefix, "id");
+    format!("{}_{}_{}", clean_prefix, stamp, short)
+}
+
+fn genesis_hash() -> String {
+    sha256::sha256_hex(b"LATTICE-AUDIT-GENESIS-V1")
+}
+
+fn records_dir(root: &str, collection: &str) -> String {
+    util::path_join(&util::path_join(&util::path_join(root, "records"), collection), "")
+}
+
+fn record_path(root: &str, collection: &str, id: &str) -> String {
+    util::path_join(&records_dir(root, collection), &format!("{}.json", id))
+}
+
+fn audit_entries_dir(root: &str) -> String {
+    util::path_join(&util::path_join(root, "audit"), "entries")
+}
+
+fn audit_head_path(root: &str) -> String {
+    util::path_join(&util::path_join(root, "audit"), "head.json")
+}
+
+fn audit_entry_path(root: &str, seq: u64) -> String {
+    util::path_join(&audit_entries_dir(root), &format!("{:08}.json", seq))
+}
+
+fn meta_path(root: &str) -> String {
+    util::path_join(root, "meta.json")
+}
+
+/// Take an advisory exclusive lock held by a file descriptor until drop.
+/// The lock file itself is not a JSON record and is ignored by list/verify.
+fn lock_store_file(root: &str, filename: &str) -> Result<std::fs::File, String> {
+    util::ensure_dir(root)?;
+    let path = util::path_join(root, filename);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    options.create(true);
+    let file = match options.open(&path) {
+        Ok(value) => value,
+        Err(error) => return Err(format!("cannot open lock file {}: {}", path, error)),
+    };
+    if let Err(error) = file.lock() {
+        return Err(format!("cannot lock {}: {}", path, error));
+    }
+    Ok(file)
+}
+
+/// Initialise the structured-file store if needed and return its metadata.
+pub fn init(root: &str) -> Result<Json, String> {
+    util::ensure_dir(root)?;
+    util::ensure_dir(&util::path_join(&util::path_join(root, "records"), ""))?;
+    for collection in COLLECTIONS {
+        let dir = util::path_join(&util::path_join(root, "records"), collection);
+        util::ensure_dir(&dir)?;
+    }
+    util::ensure_dir(audit_entries_dir(root).as_str())?;
+    let meta_file = meta_path(root);
+    if util::file_exists(&meta_file) {
+        return json::load(&meta_file);
+    }
+    let meta = Json::from_entries(vec![
+        ("schema_version", Json::s(STORAGE_SCHEMA)),
+        ("format", Json::s(STORAGE_FORMAT)),
+        ("created_at_utc", Json::s(&time::utc_now())),
+        ("sqlite_used", Json::b(false)),
+        ("python_runtime_used", Json::b(false)),
+        ("note", Json::s("Immutable JSON records plus a SHA-256 hash-chained audit log. Integrity checks are tamper-evident, not a signature.")),
+    ]);
+    json::save_atomic(&meta_file, &meta)?;
+    Ok(meta)
+}
+
+fn load_or_init(root: &str) -> Result<Json, String> {
+    if !util::file_exists(&meta_path(root)) {
+        init(root)?;
+    }
+    json::load(&meta_path(root))
+}
+
+pub fn is_initialised(root: &str) -> bool {
+    util::file_exists(&meta_path(root))
+}
+
+/// Insert a new immutable record. Refuses to overwrite an existing id.
+pub fn insert_record(root: &str, collection: &str, id: &str, value: &Json) -> Result<(), String> {
+    if !valid_collection(collection) {
+        return Err(format!("unknown storage collection: {}", collection));
+    }
+    if !valid_id(id) {
+        return Err(format!("invalid record id: {}", id));
+    }
+    load_or_init(root)?;
+    let _record_lock = lock_store_file(root, "records.lock")?;
+    let path = record_path(root, collection, id);
+    if util::file_exists(&path) {
+        return Err(format!("record already exists: {}/{}", collection, id));
+    }
+    json::save_atomic(&path, value)
+}
+
+pub fn load_record(root: &str, collection: &str, id: &str) -> Result<Json, String> {
+    if !valid_collection(collection) || !valid_id(id) {
+        return Err(String::from("invalid collection or record id"));
+    }
+    let path = record_path(root, collection, id);
+    json::load(&path)
+}
+
+/// Rewrite a record in place. Only used for explicit lifecycle updates
+/// (session sealing, research status) and always accompanied by an audit entry.
+fn rewrite_record(root: &str, collection: &str, id: &str, value: &Json) -> Result<(), String> {
+    if !valid_collection(collection) || !valid_id(id) {
+        return Err(String::from("invalid collection or record id"));
+    }
+    load_or_init(root)?;
+    let _record_lock = lock_store_file(root, "records.lock")?;
+    let path = record_path(root, collection, id);
+    if !util::file_exists(&path) {
+        return Err(format!("record not found: {}/{}", collection, id));
+    }
+    json::save_atomic(&path, value)
+}
+
+pub fn list_ids(root: &str, collection: &str) -> Result<Vec<String>, String> {
+    if !valid_collection(collection) {
+        return Err(format!("unknown storage collection: {}", collection));
+    }
+    util::ensure_dir(records_dir(root, collection).as_str())?;
+    let entries = match std::fs::read_dir(records_dir(root, collection)) {
+        Ok(value) => value,
+        Err(error) => return Err(format!("cannot list collection {}: {}", collection, error)),
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for item in entries {
+        let Ok(entry) = item else { continue; };
+        let Ok(name) = entry.file_name().into_string() else { continue; };
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let id = &name[0..name.len() - 5];
+        ids.push(String::from(id));
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+pub fn list_records(root: &str, collection: &str) -> Result<Vec<Json>, String> {
+    let ids = list_ids(root, collection)?;
+    let mut out: Vec<Json> = Vec::new();
+    for id in ids {
+        out.push(load_record(root, collection, &id)?);
+    }
+    Ok(out)
+}
+
+pub fn count_records(root: &str, collection: &str) -> Result<u64, String> {
+    Ok(list_ids(root, collection)?.len() as u64)
+}
+
+// ---------------------------------------------------------------------------
+// Audit chain
+// ---------------------------------------------------------------------------
+
+fn read_audit_head(root: &str) -> Result<(u64, String), String> {
+    let path = audit_head_path(root);
+    if !util::file_exists(&path) {
+        return Ok((0u64, genesis_hash()));
+    }
+    let head = match json::load(&path) {
+        Ok(value) => value,
+        Err(error) => return Err(format!("audit head unreadable: {}", error)),
+    };
+    let seq = match head.get_u64("seq") {
+        Some(value) => value,
+        None => return Err(String::from("audit head has no integer seq")),
+    };
+    let hash = match head.get_str("entry_hash") {
+        Some(value) => value.to_string(),
+        None => return Err(String::from("audit head has no entry_hash")),
+    };
+    Ok((seq, hash))
+}
+
+fn audit_head(root: &str) -> (u64, String) {
+    match read_audit_head(root) {
+        Ok(value) => value,
+        Err(_) => (0u64, genesis_hash()),
+    }
+}
+
+/// Append one audit entry and update the chain head. An advisory lock
+/// serializes writers across processes and threads; entries become visible
+/// before the head advances so a crash window is detected by verify_audit.
+pub fn append_audit(
+    root: &str,
+    action: &str,
+    entity_kind: &str,
+    entity_id: &str,
+    details: &Json,
+) -> Result<Json, String> {
+    load_or_init(root)?;
+    util::ensure_dir(audit_entries_dir(root).as_str())?;
+    let _audit_lock = lock_store_file(root, "audit.lock")?;
+    let (last_seq, prev_hash) = read_audit_head(root)?;
+    let seq = last_seq + 1;
+    let body = Json::from_entries(vec![
+        ("schema_version", Json::s(AUDIT_SCHEMA)),
+        ("seq", Json::u(seq)),
+        ("recorded_at_utc", Json::s(&time::utc_now())),
+        ("action", Json::s(action)),
+        ("entity_kind", Json::s(entity_kind)),
+        ("entity_id", Json::s(entity_id)),
+        ("details", details.clone()),
+        ("prev_hash", Json::s(&prev_hash)),
+    ]);
+    let entry_hash = integrity::hash_document_hex(&body);
+    let mut entry = body;
+    entry.put("entry_hash", Json::s(&entry_hash));
+    let path = audit_entry_path(root, seq);
+    if util::file_exists(&path) {
+        return Err(format!("audit sequence already exists: {}", seq));
+    }
+    json::save_atomic(&path, &entry)?;
+    let head = Json::from_entries(vec![
+        ("schema_version", Json::s(AUDIT_SCHEMA)),
+        ("seq", Json::u(seq)),
+        ("entry_hash", Json::s(&entry_hash)),
+        ("updated_at_utc", Json::s(&time::utc_now())),
+    ]);
+    if let Err(error) = json::save_atomic(&audit_head_path(root), &head) {
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok(entry)
+}
+
+pub fn verify_audit(root: &str) -> Json {
+    let mut errors: Vec<Json> = Vec::new();
+    let dir = audit_entries_dir(root);
+    if !util::dir_exists(&dir) {
+        return Json::from_entries(vec![
+            ("ok", Json::b(false)),
+            ("entries_checked", Json::u(0)),
+            ("head_seq", Json::u(0)),
+            ("errors", Json::Arr(vec![Json::s("audit directory missing")])),
+            ("note", Json::s("Empty or uninitialised store has no audit chain to verify.")),
+        ]);
+    }
+    let mut files: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for item in entries {
+            let Ok(entry) = item else { continue; };
+            let Ok(name) = entry.file_name().into_string() else { continue; };
+            if name.ends_with(".json") {
+                files.push(name);
+            }
+        }
+    }
+    files.sort();
+    let mut expected_prev = genesis_hash();
+    let mut expected_seq = 1u64;
+    let mut last_seq = 0u64;
+    let mut last_hash = genesis_hash();
+    let mut checked = 0u64;
+    for name in files {
+        let path = util::path_join(&dir, &name);
+        let entry = match json::load(&path) {
+            Ok(value) => value,
+            Err(error) => {
+                errors.push(Json::s(&format!("{}: {}", name, error)));
+                continue;
+            }
+        };
+        checked += 1;
+        let seq = entry.get_u64("seq").unwrap_or(0);
+        if seq != expected_seq {
+            errors.push(Json::s(&format!("{}: sequence mismatch (expected {}, found {})", name, expected_seq, seq)));
+        }
+        if name != format!("{:08}.json", seq) {
+            errors.push(Json::s(&format!("{}: file name does not match recorded sequence {}", name, seq)));
+        }
+        if entry.get_str("schema_version") != Some(AUDIT_SCHEMA) {
+            errors.push(Json::s(&format!("{}: unsupported audit schema", name)));
+        }
+        let prev = entry.get_str("prev_hash").unwrap_or("");
+        if prev != expected_prev {
+            errors.push(Json::s(&format!("{}: previous hash mismatch", name)));
+        }
+        let stored_hash = entry.get_str("entry_hash").unwrap_or("").to_string();
+        let body = Json::from_entries(vec![
+            ("schema_version", entry.get("schema_version").cloned().unwrap_or(Json::Null)),
+            ("seq", entry.get("seq").cloned().unwrap_or(Json::Null)),
+            ("recorded_at_utc", entry.get("recorded_at_utc").cloned().unwrap_or(Json::Null)),
+            ("action", entry.get("action").cloned().unwrap_or(Json::Null)),
+            ("entity_kind", entry.get("entity_kind").cloned().unwrap_or(Json::Null)),
+            ("entity_id", entry.get("entity_id").cloned().unwrap_or(Json::Null)),
+            ("details", entry.get("details").cloned().unwrap_or(Json::Null)),
+            ("prev_hash", entry.get("prev_hash").cloned().unwrap_or(Json::Null)),
+        ]);
+        let recomputed = integrity::hash_document_hex(&body);
+        if stored_hash != recomputed {
+            errors.push(Json::s(&format!("{}: entry hash mismatch", name)));
+        }
+        expected_prev = stored_hash.clone();
+        last_hash = stored_hash;
+        last_seq = seq;
+        expected_seq = seq + 1;
+    }
+    let mut head_seq_value = 0u64;
+    match read_audit_head(root) {
+        Ok((head_seq, head_hash)) => {
+            head_seq_value = head_seq;
+            if head_seq != last_seq {
+                errors.push(Json::s("audit head sequence does not match last entry"));
+            }
+            if head_hash != last_hash {
+                errors.push(Json::s("audit head hash does not match last entry"));
+            }
+        }
+        Err(error) => {
+            errors.push(Json::s(&error));
+        }
+    }
+    Json::from_entries(vec![
+        ("ok", Json::b(errors.is_empty())),
+        ("entries_checked", Json::u(checked)),
+        ("head_seq", Json::u(head_seq_value)),
+        ("errors", Json::Arr(errors)),
+        ("note", Json::s("Hash chain detects reordering, gaps, missing/corrupt head and content changes relative to the chain. It does not prevent an attacker who can rewrite the whole store from producing a new consistent chain.")),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Sessions and generic artifact records
+// ---------------------------------------------------------------------------
+
+pub fn create_session(root: &str, label: &str, host_system_id: Option<&str>, metadata: Json) -> Result<Json, String> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() || trimmed.len() > 200 {
+        return Err(String::from("session label must be 1..=200 characters"));
+    }
+    init(root)?;
+    let session_id = new_id("session");
+    let mut doc = Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.session.v4")),
+        ("session_id", Json::s(&session_id)),
+        ("label", Json::s(trimmed)),
+        ("created_at_utc", Json::s(&time::utc_now())),
+        ("status", Json::s("active")),
+        ("storage_format", Json::s(STORAGE_FORMAT)),
+        ("metadata", metadata),
+    ]);
+    match host_system_id {
+        Some(id) => doc.put("host_system_id", Json::s(id)),
+        None => doc.put("host_system_id", Json::Null),
+    }
+    insert_record(root, "sessions", &session_id, &doc)?;
+    let _ = append_audit(
+        root,
+        "session.create",
+        "session",
+        &session_id,
+        &Json::from_entries(vec![("label", Json::s(trimmed))]),
+    );
+    Ok(doc)
+}
+
+pub fn get_session(root: &str, session_id: &str) -> Result<Json, String> {
+    load_record(root, "sessions", session_id)
+}
+
+pub fn list_sessions(root: &str) -> Result<Vec<Json>, String> {
+    list_records(root, "sessions")
+}
+
+pub fn seal_session(root: &str, session_id: &str) -> Result<Json, String> {
+    let mut doc = get_session(root, session_id)?;
+    if doc.get_str("status") != Some("active") {
+        return Err(format!("session is not active: {}", session_id));
+    }
+    doc.put("status", Json::s("sealed"));
+    doc.put("sealed_at_utc", Json::s(&time::utc_now()));
+    rewrite_record(root, "sessions", session_id, &doc)?;
+    let _ = append_audit(
+        root,
+        "session.seal",
+        "session",
+        session_id,
+        &Json::from_entries(vec![("status", Json::s("sealed"))]),
+    );
+    Ok(doc)
+}
+
+/// Record a wrapped artifact document tied to a session.
+pub fn record_artifact(
+    root: &str,
+    collection: &str,
+    prefix: &str,
+    session_id: &str,
+    title: &str,
+    document: &Json,
+) -> Result<Json, String> {
+    if !valid_collection(collection) {
+        return Err(format!("unknown storage collection: {}", collection));
+    }
+    init(root)?;
+    let record_id = new_id(prefix);
+    let wrapper = Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.stored_record.v4")),
+        ("record_id", Json::s(&record_id)),
+        ("collection", Json::s(collection)),
+        ("session_id", Json::s(session_id)),
+        ("title", Json::s(title)),
+        ("recorded_at_utc", Json::s(&time::utc_now())),
+        ("document_hash_sha256", Json::s(&integrity::hash_document_hex(document))),
+        ("document", document.clone()),
+    ]);
+    insert_record(root, collection, &record_id, &wrapper)?;
+    let _ = append_audit(
+        root,
+        "record.create",
+        collection,
+        &record_id,
+        &Json::from_entries(vec![
+            ("session_id", Json::s(session_id)),
+            ("title", Json::s(title)),
+            ("document_hash_sha256", Json::s(&integrity::hash_document_hex(document))),
+        ]),
+    );
+    Ok(wrapper)
+}
+
+pub fn record_snapshot(root: &str, session_id: &str, capture: &Json) -> Result<Json, String> {
+    record_artifact(root, "snapshots", "snapshot", session_id, "Hardware capture", capture)
+}
+
+pub fn record_research(
+    root: &str,
+    session_id: Option<&str>,
+    kind: &str,
+    title: &str,
+    content: &str,
+    tags: Vec<String>,
+    status: &str,
+) -> Result<Json, String> {
+    let allowed_kinds = ["question", "hypothesis", "observation", "method", "result", "decision", "note"];
+    if !allowed_kinds.contains(&kind) {
+        return Err(format!("unknown research kind: {}", kind));
+    }
+    let allowed_status = ["open", "supported", "refuted", "inconclusive", "archived"];
+    if !allowed_status.contains(&status) {
+        return Err(format!("unknown research status: {}", status));
+    }
+    let trimmed_title = title.trim();
+    if trimmed_title.is_empty() || trimmed_title.len() > 240 {
+        return Err(String::from("research title must be 1..=240 characters"));
+    }
+    init(root)?;
+    let record_id = new_id("research");
+    let mut tag_json: Vec<Json> = Vec::new();
+    for tag in tags {
+        let clean = util::sanitize_token(&tag, "tag");
+        tag_json.push(Json::s(&clean));
+    }
+    let mut doc = Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.research_entry.v4")),
+        ("entry_id", Json::s(&record_id)),
+        ("kind", Json::s(kind)),
+        ("status", Json::s(status)),
+        ("title", Json::s(trimmed_title)),
+        ("content", Json::s(content)),
+        ("tags", Json::Arr(tag_json)),
+        ("evidence", Json::Arr(Vec::new())),
+        ("created_at_utc", Json::s(&time::utc_now())),
+        ("updated_at_utc", Json::s(&time::utc_now())),
+    ]);
+    match session_id {
+        Some(id) => doc.put("session_id", Json::s(id)),
+        None => doc.put("session_id", Json::Null),
+    }
+    insert_record(root, "research", &record_id, &doc)?;
+    let _ = append_audit(
+        root,
+        "research.create",
+        "research",
+        &record_id,
+        &Json::from_entries(vec![("kind", Json::s(kind)), ("title", Json::s(trimmed_title))]),
+    );
+    Ok(doc)
+}
+
+pub fn list_research(root: &str) -> Result<Vec<Json>, String> {
+    list_records(root, "research")
+}
+
+pub fn update_research_status(root: &str, entry_id: &str, status: &str) -> Result<Json, String> {
+    let allowed_status = ["open", "supported", "refuted", "inconclusive", "archived"];
+    if !allowed_status.contains(&status) {
+        return Err(format!("unknown research status: {}", status));
+    }
+    let mut doc = load_record(root, "research", entry_id)?;
+    doc.put("status", Json::s(status));
+    doc.put("updated_at_utc", Json::s(&time::utc_now()));
+    rewrite_record(root, "research", entry_id, &doc)?;
+    let _ = append_audit(
+        root,
+        "research.status",
+        "research",
+        entry_id,
+        &Json::from_entries(vec![("status", Json::s(status))]),
+    );
+    Ok(doc)
+}
+
+pub fn load_settings(root: &str) -> Result<Json, String> {
+    let path = util::path_join(root, "settings.json");
+    if util::file_exists(&path) {
+        json::load(&path)
+    } else {
+        Ok(Json::object())
+    }
+}
+
+pub fn save_settings(root: &str, settings: &Json) -> Result<(), String> {
+    init(root)?;
+    json::save_atomic(&util::path_join(root, "settings.json"), settings)
+}
+
+/// Summary of record counts and audit verification for CLI/Workbench display.
+pub fn storage_report(root: &str) -> Result<Json, String> {
+    let meta = init(root)?;
+    let mut counts = Json::object();
+    for collection in COLLECTIONS {
+        let count = count_records(root, collection)?;
+        counts.put(collection, Json::u(count));
+    }
+    let audit = verify_audit(root);
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.storage_report.v4")),
+        ("root", Json::s(root)),
+        ("meta", meta),
+        ("counts", counts),
+        ("audit", audit),
+        ("sqlite_used", Json::b(false)),
+        ("format", Json::s(STORAGE_FORMAT)),
+    ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_and_audit_chain_round_trip() {
+        let base = format!("/tmp/lattice-storage-test-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&base);
+        let meta = init(&base).expect("init");
+        assert_eq!(meta.get_str("schema_version"), Some(STORAGE_SCHEMA));
+        assert_eq!(meta.get_bool("sqlite_used"), Some(false));
+        let session = create_session(&base, "test session", Some("host123"), Json::object()).expect("session");
+        let sid = session.get_str("session_id").expect("id").to_string();
+        assert_eq!(session.get_str("status"), Some("active"));
+        let first = append_audit(&base, "test.event", "session", &sid, &Json::from_entries(vec![("n", Json::u(1))])).expect("audit 1");
+        let second = append_audit(&base, "test.event", "session", &sid, &Json::from_entries(vec![("n", Json::u(2))])).expect("audit 2");
+        assert_eq!(first.get_u64("seq"), Some(2));
+        assert_eq!(second.get_u64("seq"), Some(3));
+        assert_eq!(second.get_str("prev_hash"), first.get_str("entry_hash"));
+        let report = verify_audit(&base);
+        assert_eq!(report.get_bool("ok"), Some(true));
+        let sealed = seal_session(&base, &sid).expect("seal");
+        assert_eq!(sealed.get_str("status"), Some("sealed"));
+        let after = verify_audit(&base);
+        assert_eq!(after.get_bool("ok"), Some(true));
+        assert_eq!(after.get_u64("entries_checked"), Some(4));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tampering_with_audit_entry_is_detected() {
+        let base = format!("/tmp/lattice-storage-tamper-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&base);
+        init(&base).expect("init");
+        append_audit(&base, "a", "x", "y", &Json::object()).expect("audit");
+        let path = audit_entry_path(&base, 1);
+        let mut doc = json::load(&path).expect("load");
+        doc.put("action", Json::s("changed"));
+        json::save_atomic(&path, &doc).expect("tamper");
+        let report = verify_audit(&base);
+        assert_eq!(report.get_bool("ok"), Some(false));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn artifacts_are_immutable_and_research_is_recorded() {
+        let base = format!("/tmp/lattice-storage-records-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&base);
+        init(&base).expect("init");
+        let doc = Json::from_entries(vec![("value", Json::u(7))]);
+        assert!(insert_record(&base, "reports", "fixed", &doc).is_ok());
+        assert!(insert_record(&base, "reports", "fixed", &doc).is_err());
+        let entry = record_research(&base, None, "hypothesis", "Slower under load", "Test with controlled runs.", vec![String::from("cpu")], "open").expect("research");
+        assert_eq!(entry.get_str("status"), Some("open"));
+        let list = list_research(&base).expect("list");
+        assert_eq!(list.len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn storage_report_counts_and_privacy_fields() {
+        let base = format!("/tmp/lattice-storage-report-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&base);
+        let report = storage_report(&base).expect("report");
+        assert_eq!(report.get_bool("sqlite_used"), Some(false));
+        assert!(report.get("counts").is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn empty_store_audit_verifies_against_genesis_head() {
+        let base = format!("/tmp/lattice-storage-empty-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&base);
+        init(&base).expect("init");
+        let report = verify_audit(&base);
+        assert_eq!(report.get_bool("ok"), Some(true));
+        assert_eq!(report.get_u64("entries_checked"), Some(0));
+        assert_eq!(report.get_u64("head_seq"), Some(0));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn missing_corrupt_or_stale_head_and_corrupt_entries_are_detected() {
+        let base = format!("/tmp/lattice-storage-corrupt-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&base);
+        init(&base).expect("init");
+        append_audit(&base, "a", "x", "y", &Json::object()).expect("audit");
+        let head_path = audit_head_path(&base);
+        let good_head = json::load(&head_path).expect("head");
+
+        let mut bad_head = good_head.clone();
+        bad_head.put("seq", Json::u(9));
+        json::save_atomic(&head_path, &bad_head).expect("stale head");
+        assert_eq!(verify_audit(&base).get_bool("ok"), Some(false));
+        assert!(std::fs::remove_file(&head_path).is_ok());
+        assert_eq!(verify_audit(&base).get_bool("ok"), Some(false));
+
+        json::save_atomic(&head_path, &good_head).expect("restore head");
+        assert_eq!(verify_audit(&base).get_bool("ok"), Some(true));
+        let entry_path = audit_entry_path(&base, 1);
+        assert!(std::fs::write(&entry_path, b"{not valid json").is_ok());
+        let report = verify_audit(&base);
+        assert_eq!(report.get_bool("ok"), Some(false));
+        assert!(report.get("errors").is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_audit_appends_are_serialized_and_chain_verifies() {
+        let base = format!("/tmp/lattice-storage-concurrent-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&base);
+        init(&base).expect("init");
+        let base_a = base.clone();
+        let base_b = base.clone();
+        let (result_a, result_b) = std::thread::join(
+            move || append_audit(&base_a, "thread.a", "event", "a", &Json::object()),
+            move || append_audit(&base_b, "thread.b", "event", "b", &Json::object()),
+        );
+        let first = result_a.expect("thread a append");
+        let second = result_b.expect("thread b append");
+        let mut sequences = vec![first.get_u64("seq").unwrap_or(0), second.get_u64("seq").unwrap_or(0)];
+        sequences.sort();
+        assert_eq!(sequences, vec![1u64, 2u64]);
+        let report = verify_audit(&base);
+        assert_eq!(report.get_bool("ok"), Some(true));
+        assert_eq!(report.get_u64("entries_checked"), Some(2));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

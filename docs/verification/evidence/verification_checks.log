@@ -1,0 +1,175 @@
+LATTICE POST-CERTIFICATE VERIFICATION CHECKS
+Generated (UTC): 2026-12-30T09:13:59Z
+Note: This file is intentionally not listed in the certificate evidence_files to avoid self-referential hashes.
+Environment: isolated temporary XDG data/config directory; no Python invoked.
+
+=== version ===
+COMMAND: <PROJECT_ROOT>/bazel-bin/app/lattice_rattle --version
+LATTICE 0.3.0-rattle (Rattle-only terminal application)
+Core: lattice_core/1.0.0 | language: Rattle (Rust dialect) | storage: lattice.storage.v4 (JSON files, no SQLite/Python)
+
+EXIT: 0
+ELAPSED_MS: 2
+
+=== formal_verify ===
+COMMAND: <PROJECT_ROOT>/bazel-bin/app/lattice_rattle formal verify
+CERTIFICATE VERIFICATION
+Certificate          : <PROJECT_ROOT>/docs/verification/verification_certificate.v1.json
+ok                   : true
+checked files        : 63
+certificate doc SHA-256  (canonical): 2830dbaeafeca1615ccdff39f6eeaff932485f9f937ae85b7a9afd08bf977bbb
+certificate file SHA-256 (raw bytes): 0a46a25e8ba835bba9943f5444c61bdea9b541aabf32398e6de5fedc0ac607f4
+Errors               : []
+Checks certificate schema, recorded core contract counts against core/src/lib.rt, and hashes of listed evidence/source files. certificate_hash_sha256 is the canonical JSON document hash; certificate_file_sha256 hashes the raw file bytes. Does not re-run the proof checker or sign the certificate.
+
+EXIT: 0
+ELAPSED_MS: 11
+
+=== formal_inventory ===
+COMMAND: <PROJECT_ROOT>/bazel-bin/app/lattice_rattle formal inventory
+FORMAL VERIFICATION REGISTRY
+Scope: PROVED only for enumerated lattice_core contracts. No whole-program proof is claimed.
+Core contract functions: 12 | ensures clauses: 17 | requires clauses: 13
+Certificate present: true | consistent with core source: true | certificate matches current core source contract counts and records a passing core build
+Status counts: PROVED=12 TESTED=9 ASSUMED=2 UNVERIFIED=4 FAILED=0
+Property ID                                 Status       Category         Statement                                                             
+------------------------------------------  -----------  ---------------  ----------------------------------------------------------------------
+core.MetricKind::from_code.contract         PROVED       data_structures  The 1 ensures clause(s) of lattice_core::MetricKind::from_code are che~
+core.MetricKind::code.contract              PROVED       data_structures  The 1 ensures clause(s) of lattice_core::MetricKind::code are checked ~
+core.MetricKind::unit.contract              PROVED       data_structures  The 1 ensures clause(s) of lattice_core::MetricKind::unit are checked ~
+core.MetricKind::max_plausible.contract     PROVED       data_structures  The 1 ensures clause(s) of lattice_core::MetricKind::max_plausible are~
+core.MetricKind::validate.contract          PROVED       data_structures  The 1 ensures clause(s) of lattice_core::MetricKind::validate are chec~
+core.Unit::code.contract                    PROVED       data_structures  The 1 ensures clause(s) of lattice_core::Unit::code are checked by the~
+core.Unit::memory_used_kib.contract         PROVED       arithmetic       The 3 ensures clause(s) of lattice_core::Unit::memory_used_kib are che~
+core.Unit::ratio_ppm.contract               PROVED       arithmetic       The 2 ensures clause(s) of lattice_core::Unit::ratio_ppm are checked b~
+core.Unit::predict_runtime_ns.contract      PROVED       arithmetic       The 2 ensures clause(s) of lattice_core::Unit::predict_runtime_ns are ~
+core.Unit::abs_diff_u64.contract            PROVED       arithmetic       The 1 ensures clause(s) of lattice_core::Unit::abs_diff_u64 are checke~
+core.Unit::relative_error_ppm.contract      PROVED       arithmetic       The 2 ensures clause(s) of lattice_core::Unit::relative_error_ppm are ~
+core.Unit::within_tolerance_ppm.contract    PROVED       arithmetic       The 1 ensures clause(s) of lattice_core::Unit::within_tolerance_ppm ar~
+verification.certificate.consistency        TESTED       invariants       The verification certificate schema and recorded core contract counts ~
+observer.proc_sysfs.bounded                 TESTED       parsers          Read-only /proc and /sys observation rejects malformed numeric input, ~
+serialization.json_canonical                TESTED       serialization    JSON parsing and canonical serialization round-trip valid documents, s~
+integrity.sha256_merkle_manifest            TESTED       integrity        SHA-256 matches FIPS vectors; manifest verification detects modified, ~
+workloads.bounded_safety                    TESTED       buffers          CPU, memory, storage, loopback-network and concurrent workloads enforc~
+twin.arithmetic_and_validation              TESTED       twin             Calibration, simulation and tolerance comparison use exact integer ari~
+storage.audit_chain_and_structured_files    TESTED       integrity        The Rattle-native structured-file store writes immutable JSON records ~
+fault_injection.simulated_only              TESTED       invariants       All fault scenarios operate only on abstract Twin values and emit simu~
+causal.descriptive_not_causal               TESTED       invariants       Correlation, anomaly detection and hypotheses are descriptive; every h~
+twin.physical_validity                      UNVERIFIED   twin             The Digital Twin prediction accurately describes physical host behavio~
+observation.physical_truth                  UNVERIFIED   validation       Observed /proc and /sys values truthfully represent the physical hardw~
+causality.claims                            UNVERIFIED   invariants       An observed anomaly or correlation is caused by a specific host or wor~
+application.whole_program_proof             UNVERIFIED   invariants       The whole LATTICE terminal application, observer, storage, report rend~
+assumption.host_environment                 ASSUMED      validation       The Fedora Linux x86_64 host, kernel, /proc and /sys sources are avail~
+assumption.toolchain_trust                  ASSUMED      invariants       The Rattle/AnTT compiler, proof checker and Bazel toolchain are truste~
+
+EXIT: 0
+ELAPSED_MS: 2
+
+=== doctor ===
+COMMAND: <PROJECT_ROOT>/bazel-bin/app/lattice_rattle doctor
+LATTICE DOCTOR - 0.3.0-rattle | core lattice_core/1.0.0
+Project root: <PROJECT_ROOT>
+Status  Area             Check                     Detail                                                                          
+------  ---------------  ------------------------  --------------------------------------------------------------------------------
+ok      project          MODULE.bazel              <PROJECT_ROOT>/MODULE.bazel                                        
+ok      core             core/src/lib.rt           <PROJECT_ROOT>/core/src/lib.rt                                     
+ok      proofs           core/specs/Lib.antt       <PROJECT_ROOT>/core/specs/Lib.antt                                 
+ok      proofs           core/proofs/Lib.antt      <PROJECT_ROOT>/core/proofs/Lib.antt                                
+ok      app              app/src/main.rt           <PROJECT_ROOT>/app/src/main.rt                                     
+ok      launcher         bin/lattice               <PROJECT_ROOT>/bin/lattice                                         
+ok      test-runner      scripts/lattice_test_com~  <PROJECT_ROOT>/scripts/lattice_test_completo.sh                    
+ok      certificate      docs/verification/verifi~  <PROJECT_ROOT>/docs/verification/verification_certificate.v1.json  
+ok      bazel            bazel                     Bazel resolved: /usr/local/bin/bazel                                            
+ok      rattle-toolchai~  rattle-toolchain          Rattle module resolved: <RATTLE_MODULE>                                 
+ok      rattle-binary    rattle-binary             Rattle application binary: <PROJECT_ROOT>/bazel-bin/app/lattice_rat~
+ok      observer         observer                  Read-only capture validated: accepted=11 unavailable=0                          
+ok      storage          storage                   Rattle-native storage lattice.storage.v4 at <TMP_VERIFY>/data/lattice/store (~
+ok      certificate      certificate               Certificate verified against core source and 63 evidence/source files           
+ok      config           config                    Configuration <TMP_VERIFY>/config/lattice/config.json valid (tolerance_ppm=20~
+ok      gui              gui                       No GUI is shipped in this Rattle-only release; terminal interface is the support~
+Summary: failures=0 warnings=0
+
+EXIT: 0
+ELAPSED_MS: 13
+
+=== security_overview ===
+COMMAND: <PROJECT_ROOT>/bazel-bin/app/lattice_rattle security overview
+SECURITY & INTEGRITY OVERVIEW
+Generated (UTC)       : 2026-12-30T09:13:59.812Z
+Store root            : <TMP_VERIFY>/data/lattice/store
+Storage format        : rattle-native-json-files (SQLite used: false, Python runtime used: false)
+Audit chain           : ok=true entries=0 head_seq=0
+Certificate           : ok=true checked_files=63
+Core source present   : true (SHA-256 a866e782d0fe99cd5f0615026f4bdaa0e92ee9d1e9aa9068e5f4b18abe5198b6)
+Stored record counts  : {"artifacts":0,"causal":0,"comparisons":0,"events":0,"experi~
+Trust boundary        : Hash chains and manifests detect change relative to stored roots; they are not signatures. OS permissions, user account security and an external trusted root are outside this tool.
+Audit errors          : []
+
+EXIT: 0
+ELAPSED_MS: 12
+
+=== demo ===
+COMMAND: <PROJECT_ROOT>/bazel-bin/app/lattice_rattle demo --out-dir <TMP_VERIFY>/demo --calibration-iterations 50000 --target-iterations 100000 --sample-gap-ms 0 --tolerance-ppm 1000000
+LATTICE DEMO - Hardware Reality vs Digital Twin (Rattle-only, single host)
+Output directory     : <TMP_VERIFY>/demo
+Session ID           : demo_20261230T091359818Z_d9756c8fa968
+Store session ID     : session_20261230T091359831Z_7c4fa9ba3e38
+Calibration workload : 50000 iterations
+Target workload      : 100000 iterations
+Simulated CPU time   : 124800 ns (SIMULATED)
+Observed CPU time    : 123324 ns (OBSERVED)
+Relative error       : 11968 ppm
+Declared tolerance   : 1000000 ppm
+Comparison outcome   : WITHIN_TOLERANCE
+Certificate copied   : true (verification ok: true)
+Merkle root          : 913b5b4ae4186fbd071ae98890a835b114e5a15b19b2b1b5d8c1c5e9c6d85332
+Manifest verified    : true
+Report               : <TMP_VERIFY>/demo/report.md
+Elapsed              : 11 ms
+Note: single-host demonstration only; not general Twin accuracy and not a whole-program proof.
+Historical sealed bundles under reports/ are not modified.
+
+EXIT: 0
+ELAPSED_MS: 18
+
+=== security_verify_demo ===
+COMMAND: <PROJECT_ROOT>/bazel-bin/app/lattice_rattle security verify <TMP_VERIFY>/demo
+BUNDLE VERIFICATION <TMP_VERIFY>/demo
+ok                   : true
+checked artifacts    : 13
+Merkle root          : 913b5b4ae4186fbd071ae98890a835b114e5a15b19b2b1b5d8c1c5e9c6d85332
+Errors               : []
+Mode                 : read_only_verify (read-only; historical bundles are not modified)
+Integrity verification detects changes relative to the manifest and Merkle root; it does not authenticate the manifest itself.
+
+EXIT: 0
+ELAPSED_MS: 3
+
+=== reports_verify_demo ===
+COMMAND: <PROJECT_ROOT>/bazel-bin/app/lattice_rattle reports verify <TMP_VERIFY>/demo
+REPORT BUNDLE VERIFICATION <TMP_VERIFY>/demo
+ok                : true
+checked artifacts : 13
+Merkle root       : 913b5b4ae4186fbd071ae98890a835b114e5a15b19b2b1b5d8c1c5e9c6d85332
+errors            : []
+
+EXIT: 0
+ELAPSED_MS: 3
+
+=== reports_list ===
+COMMAND: <PROJECT_ROOT>/bazel-bin/app/lattice_rattle reports list
+REPORTS & SESSIONS - report index (read-only for historical bundles)
+Stored report references:
+  report_20261230T091359833Z_613cb18ee395 | session session_20261230T091359831Z_7c4fa9ba3e38 | Hardware Reality vs Digital Twin demo report | <TMP_VERIFY>/demo/report.md
+Historical sealed bundles under reports/ (never modified by LATTICE):
+Directory                                   Verification          Manifest   Merkle root                                                         
+------------------------------------------  --------------------  ---------  --------------------------------------------------------------------
+demo_manual_20261226T111136Z                verified              true       f031b89a97074d19d0d7bd342c76079f819e75a9a82a67e87dbb16b01c541eb1    
+demo_shell_20261225T150649Z_190120          verified              true       64de9898951f5b216029b32cb150d5e758ab1089a5857a9d1769e679ef5aaaa1    
+demo_shell_20261226T032037Z_133790          verified              true       bd304d409ac55471f3f7b34cc5d335a954b03e84e47fbc39d5303d675e6fff02    
+demo_test_20261226_130011                   verified              true       9c5cdce945c30260a99be7400567dfd653bd7e17f0fddbfaa708eb64a4bd767c    
+test_20261227_185855                        verified              true       3dd468b3d8e4758a3d8e66b925f0a04ecf3b552e3de97dc06ee43436a71b08ff    
+Historical sealed reports are preserved byte-for-byte and are not edited, re-sealed or regenerated.
+
+EXIT: 0
+ELAPSED_MS: 8

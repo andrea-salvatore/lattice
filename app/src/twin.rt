@@ -1,0 +1,564 @@
+#![dialect(Rust)]
+
+//! Digital Twin engine. Calibration is fitted from real measured workload
+//! points; simulation uses the verified core linear primitive; validation
+//! compares a simulation with an observation using verified core arithmetic.
+//! Domains without observations or calibration stay explicitly unavailable.
+//! A Twin prediction is SIMULATED, never OBSERVED or PROVED.
+
+use crate::integrity;
+use crate::json::Json;
+use crate::time;
+use lattice_core;
+
+pub const MODEL_SCHEMA: &str = "lattice.twin_model.v2";
+pub const SIMULATION_SCHEMA: &str = "lattice.twin_simulation.v2";
+pub const VALIDATION_SCHEMA: &str = "lattice.twin_validation.v2";
+pub const MODEL_ID: &str = "lattice.twin.multidomain";
+pub const MODEL_VERSION: &str = "2.1.0-rattle";
+
+const MAX_WORK_UNITS: u64 = 1_000_000_000;
+const MAX_CPU_NS: u64 = 1_000_000_000_000;
+const MAX_COST_PS: u64 = 1_000_000_000;
+const MAX_TOLERANCE_PPM: u64 = 1_000_000;
+const MAX_POINTS: usize = 64;
+
+fn opt_u(value: Option<u64>) -> Json {
+    match value {
+        Some(number) => Json::u(number),
+        None => Json::Null,
+    }
+}
+
+fn strings_to_json(items: &[&str]) -> Json {
+    let mut out: Vec<Json> = Vec::new();
+    for item in items {
+        out.push(Json::s(item));
+    }
+    Json::Arr(out)
+}
+
+/// Fit `cpu_ns = work_units * cost_ps / 1000` through the origin using exact
+/// integer least squares. Inputs are real measured (work_units, cpu_time_ns)
+/// pairs; no synthetic point is ever added.
+pub fn fit_cpu_calibration(points: &Json) -> Result<Json, String> {
+    let Some(items) = points.as_array() else {
+        return Err(String::from("calibration points must be a JSON array"));
+    };
+    if items.is_empty() {
+        return Err(String::from("CPU calibration requires at least one measured point"));
+    }
+    if items.len() > MAX_POINTS {
+        return Err(format!("CPU calibration accepts at most {} points", MAX_POINTS));
+    }
+    let mut sum_xy: u128 = 0;
+    let mut sum_xx: u128 = 0;
+    let mut cleaned: Vec<(u64, u64)> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(work) = item.get_u64("work_units") else {
+            return Err(format!("calibration point {} is missing work_units", index));
+        };
+        let Some(cpu_ns) = item.get_u64("cpu_time_ns") else {
+            return Err(format!("calibration point {} is missing cpu_time_ns", index));
+        };
+        if work == 0 || work > MAX_WORK_UNITS {
+            return Err(format!("calibration point {} work_units out of range", index));
+        }
+        if cpu_ns == 0 || cpu_ns > MAX_CPU_NS {
+            return Err(format!("calibration point {} cpu_time_ns out of range", index));
+        }
+        sum_xy += (work as u128) * (cpu_ns as u128);
+        sum_xx += (work as u128) * (work as u128);
+        cleaned.push((work, cpu_ns));
+    }
+    if sum_xx == 0 {
+        return Err(String::from("calibration points have zero work"));
+    }
+    let cost_u128 = (sum_xy * 1000u128 + sum_xx / 2u128) / sum_xx;
+    if cost_u128 < 1 || cost_u128 > MAX_COST_PS as u128 {
+        return Err(String::from("calibrated CPU cost is outside the model domain"));
+    }
+    let cost_ps = cost_u128 as u64;
+    let mut residuals: Vec<Json> = Vec::new();
+    let mut min_error: Option<u64> = None;
+    let mut max_error: Option<u64> = None;
+    for (work, cpu_ns) in &cleaned {
+        let predicted = if *work > 0 && *work <= MAX_WORK_UNITS && cost_ps > 0 && cost_ps <= MAX_COST_PS {
+            lattice_core::predict_runtime_ns(*work, cost_ps)
+        } else {
+            0
+        };
+        let abs_error = lattice_core::abs_diff_u64(*cpu_ns, predicted);
+        let rel_ppm = if *cpu_ns > 0 && *cpu_ns <= MAX_CPU_NS && predicted <= MAX_CPU_NS {
+            Some(lattice_core::relative_error_ppm(*cpu_ns, predicted))
+        } else {
+            None
+        };
+        if let Some(value) = rel_ppm {
+            min_error = match min_error {
+                Some(existing) => Some(if value < existing { value } else { existing }),
+                None => Some(value),
+            };
+            max_error = match max_error {
+                Some(existing) => Some(if value > existing { value } else { existing }),
+                None => Some(value),
+            };
+        }
+        residuals.push(Json::from_entries(vec![
+            ("work_units", Json::u(*work)),
+            ("observed_cpu_time_ns", Json::u(*cpu_ns)),
+            ("predicted_cpu_time_ns", Json::u(predicted)),
+            ("abs_error_ns", Json::u(abs_error)),
+            ("abs_relative_error_ppm", opt_u(rel_ppm)),
+        ]));
+    }
+    let uncertainty_note = if cleaned.len() >= 2 {
+        "Residual spread is empirical variation across these measured points, not a confidence interval."
+    } else {
+        "Single measured calibration point: no residual spread can be estimated."
+    };
+    Ok(Json::from_entries(vec![
+        ("method", Json::s("integer least-squares slope through the origin: round(sum(x*y)*1000 / sum(x*x))")),
+        ("point_count", Json::u(cleaned.len() as u64)),
+        ("cost_ps_per_unit", Json::u(cost_ps)),
+        ("residuals", Json::Arr(residuals)),
+        ("empirical_abs_error_ppm_min", opt_u(min_error)),
+        ("empirical_abs_error_ppm_max", opt_u(max_error)),
+        ("uncertainty_note", Json::s(uncertainty_note)),
+        ("epistemic_class", Json::s("DERIVED_FROM_OBSERVED")),
+    ]))
+}
+
+fn domain_doc(
+    availability: &str,
+    epistemic_class: &str,
+    model: &str,
+    parameters: Json,
+    calibration: Json,
+    assumptions: &[&str],
+    limitations: &[&str],
+    reason: &str,
+) -> Json {
+    Json::from_entries(vec![
+        ("availability", Json::s(availability)),
+        ("epistemic_class", Json::s(epistemic_class)),
+        ("model", Json::s(model)),
+        ("parameters", parameters),
+        ("calibration", calibration),
+        ("assumptions", strings_to_json(assumptions)),
+        ("limitations", strings_to_json(limitations)),
+        ("reason", Json::s(reason)),
+    ])
+}
+
+fn unavailable_domain(model: &str, reason: &str, limitations: &[&str]) -> Json {
+    domain_doc(
+        "unavailable",
+        "UNVERIFIED",
+        model,
+        Json::object(),
+        Json::Null,
+        &[],
+        limitations,
+        reason,
+    )
+}
+
+fn cache_parameters(capture: &Json) -> Json {
+    let mut parameters = Json::object();
+    if let Some(cpu) = capture.get("inventory").and_then(|inv| inv.get("cpu")) {
+        if let Some(caches) = cpu.get_array("cache") {
+            let mut items: Vec<Json> = Vec::new();
+            for cache in caches {
+                let level = cache.get_str("level").unwrap_or("unknown");
+                let kind = cache.get_str("type").unwrap_or("unknown");
+                let size = cache.get("bytes").cloned().unwrap_or(Json::Null);
+                items.push(Json::from_entries(vec![
+                    ("level", Json::s(level)),
+                    ("type", Json::s(kind)),
+                    ("bytes", size),
+                ]));
+            }
+            parameters.put("caches", Json::Arr(items));
+            parameters.put("count", Json::u(caches.len() as u64));
+        }
+    }
+    parameters
+}
+
+/// Build the multi-domain Twin model from an observed capture and measured
+/// calibration. This is a JSON document, not an executable artifact.
+pub fn build_model(capture: &Json, calibration: &Json, calibration_workload: &Json) -> Result<Json, String> {
+    if capture.get_str("schema_version") != Some("lattice.observer.capture.v2") {
+        return Err(String::from("unsupported or missing capture schema"));
+    }
+    let Some(cost_ps) = calibration.get_u64("cost_ps_per_unit") else {
+        return Err(String::from("calibration document has no cost_ps_per_unit"));
+    };
+    if cost_ps == 0 || cost_ps > MAX_COST_PS {
+        return Err(String::from("calibration cost_ps_per_unit outside model domain"));
+    }
+    let system = capture.get("system").cloned().unwrap_or_else(Json::object);
+    let inventory = capture.get("inventory").cloned().unwrap_or_else(Json::object);
+    let cpu = inventory.get("cpu").cloned().unwrap_or_else(Json::object);
+    let memory = inventory.get("memory").cloned().unwrap_or_else(Json::object);
+    let storage = inventory.get("storage").cloned().unwrap_or_else(Json::object);
+    let network = inventory.get("network").cloned().unwrap_or_else(Json::object);
+    let thermal = inventory.get("thermal").cloned().unwrap_or_else(Json::object);
+    let gpu = inventory.get("gpu").cloned().unwrap_or_else(Json::object);
+    let power = inventory.get("power").cloned().unwrap_or_else(Json::object);
+
+    let host_context = Json::from_entries(vec![
+        ("capture_hash", Json::s(&integrity::hash_document_hex(capture))),
+        ("system_id", system.get("system_id").cloned().unwrap_or(Json::Null)),
+        ("captured_at_utc", capture.get("captured_at_utc").cloned().unwrap_or(Json::Null)),
+        ("os_name", system.get("os_name").cloned().unwrap_or(Json::Null)),
+        ("kernel", system.get("kernel").cloned().unwrap_or(Json::Null)),
+        ("architecture", system.get("architecture").cloned().unwrap_or(Json::Null)),
+        ("cpu_model", cpu.get("model").cloned().unwrap_or(Json::Null)),
+        ("logical_cores", cpu.get("logical_count").cloned().unwrap_or(Json::Null)),
+        ("online_cores", cpu.get("online_count").cloned().unwrap_or(Json::Null)),
+        ("frequency_current_khz", cpu.get("frequency_current_khz").cloned().unwrap_or(Json::Null)),
+        ("frequency_max_khz", cpu.get("frequency_max_khz").cloned().unwrap_or(Json::Null)),
+        ("caches", cpu.get("cache").cloned().unwrap_or_else(|| Json::Arr(Vec::new()))),
+        ("memory_total_kib", memory.get("total_kib").cloned().unwrap_or(Json::Null)),
+        ("memory_available_kib", memory.get("available_kib").cloned().unwrap_or(Json::Null)),
+        ("swap_total_kib", memory.get("swap_total_kib").cloned().unwrap_or(Json::Null)),
+        ("thermal_max_milli_c", thermal.get("max_temp_milli_c").cloned().unwrap_or(Json::Null)),
+        ("storage_block_total_bytes", storage.get("block_device_total_bytes").cloned().unwrap_or(Json::Null)),
+        ("network_interface_count", network.get("interface_count").cloned().unwrap_or(Json::Null)),
+        ("gpu_cards", gpu.get("cards").cloned().unwrap_or_else(|| Json::Arr(Vec::new()))),
+        ("scope_note", Json::s("Host facts observed during this capture; not a general hardware benchmark.")),
+    ]);
+
+    let cpu_params = Json::from_entries(vec![
+        ("cost_ps_per_unit", Json::u(cost_ps)),
+        ("work_units", Json::s("deterministic LCG iterations")),
+        ("method", calibration.get("method").cloned().unwrap_or(Json::Null)),
+        ("calibration_workload", calibration_workload.clone()),
+    ]);
+    let cpu_domain = domain_doc(
+        "calibrated",
+        "CALIBRATED_FROM_OBSERVED",
+        "linear_cost_through_origin",
+        cpu_params,
+        calibration.clone(),
+        &[
+            "Cost per deterministic LCG iteration is approximately constant on the same host and runtime.",
+            "Calibration and target execution run with comparable host load and frequency conditions.",
+        ],
+        &[
+            "Not a general benchmark: predictions apply only to the calibrated single-thread LCG workload.",
+            "Does not model frequency scaling, thermal throttling, cache effects, branch prediction or contention.",
+            "A WITHIN_TOLERANCE outcome for one run does not prove model validity.",
+        ],
+        "Calibrated from real measured CPU workload on this host.",
+    );
+
+    let cache_available = cache_parameters(capture).get_u64("count").unwrap_or(0) > 0;
+    let cache_domain = if cache_available {
+        domain_doc(
+            "observed",
+            "OBSERVED",
+            "sysfs_cache_inventory",
+            cache_parameters(capture),
+            Json::Null,
+            &[],
+            &["Inventory only; hit/miss behavior and effective bandwidth are not modeled."],
+            "Read from /sys/devices/system/cpu/cpu0/cache.",
+        )
+    } else {
+        unavailable_domain(
+            "sysfs_cache_inventory",
+            "No CPU cache entries were readable from sysfs.",
+            &["Cache hierarchy is not modeled."],
+        )
+    };
+
+    let memory_available = memory.get_u64("total_kib").is_some();
+    let memory_domain = if memory_available {
+        domain_doc(
+            "observed",
+            "OBSERVED",
+            "proc_meminfo_snapshot",
+            memory.clone(),
+            Json::Null,
+            &[],
+            &["Single snapshot; allocator behavior, NUMA and bandwidth are not modeled."],
+            "Observed /proc/meminfo totals and availability.",
+        )
+    } else {
+        unavailable_domain("proc_meminfo_snapshot", "Memory totals were not available.", &["Memory domain unavailable."])
+    };
+
+    let storage_available = storage.get_u64("block_device_total_bytes").is_some();
+    let storage_domain = if storage_available {
+        domain_doc(
+            "observed",
+            "OBSERVED",
+            "sys_block_inventory",
+            storage.clone(),
+            Json::Null,
+            &[],
+            &["Device capacity only; IOPS, latency, queue depth and filesystem behavior are not modeled."],
+            "Observed block-device capacity and mount count.",
+        )
+    } else {
+        unavailable_domain("sys_block_inventory", "Block-device inventory unavailable.", &["Storage latency/throughput not modeled."])
+    };
+
+    let network_available = network.get_u64("interface_count").is_some();
+    let network_domain = if network_available {
+        domain_doc(
+            "observed",
+            "OBSERVED",
+            "proc_net_dev_inventory",
+            network.clone(),
+            Json::Null,
+            &[],
+            &["Interface counters only; remote latency, loss and bandwidth are not modeled.", "Workload network checks are loopback-only."],
+            "Observed network interface inventory without MAC addresses.",
+        )
+    } else {
+        unavailable_domain("proc_net_dev_inventory", "Network inventory unavailable.", &["Network transfer/latency not modeled."])
+    };
+
+    let gpu_cards = gpu.get_array("cards").map(|cards| cards.len()).unwrap_or(0);
+    let gpu_domain = if gpu_cards > 0 {
+        domain_doc(
+            "observed",
+            "OBSERVED_DISCOVERY_ONLY",
+            "drm_sysfs_discovery",
+            gpu.clone(),
+            Json::Null,
+            &[],
+            &["GPU telemetry and execution are unavailable; no external driver process is spawned."],
+            "DRM card discovery only; no synthetic GPU metric is produced.",
+        )
+    } else {
+        unavailable_domain("drm_sysfs_discovery", "No DRM card discovered.", &["GPU modeling and execution unavailable."])
+    };
+
+    let power_available = power.get_str("availability") == Some("available");
+    let power_domain = if power_available {
+        domain_doc(
+            "observed",
+            "OBSERVED",
+            "power_supply_sysfs",
+            power.clone(),
+            Json::Null,
+            &[],
+            &["Battery capacity/status only; power draw and energy modeling are not implemented."],
+            "Observed battery entries from /sys/class/power_supply.",
+        )
+    } else {
+        unavailable_domain("power_supply_sysfs", "No battery/power telemetry available.", &["Power and energy modeling unavailable."])
+    };
+
+    let domains = Json::from_entries(vec![
+        ("cpu", cpu_domain),
+        ("cache", cache_domain),
+        ("memory", memory_domain),
+        ("storage", storage_domain),
+        ("gpu", gpu_domain),
+        ("network", network_domain),
+        ("power", power_domain),
+        ("concurrency", unavailable_domain(
+            "not_calibrated",
+            "No concurrent calibration was supplied to this model.",
+            &["Multi-thread scaling and interference are not inferred."],
+        )),
+        ("contention", unavailable_domain(
+            "not_calibrated",
+            "Contention is not modeled; background host activity is uncontrolled.",
+            &["Cannot predict co-tenant effects."],
+        )),
+        ("transfer", unavailable_domain(
+            "not_calibrated",
+            "No data-transfer calibration was supplied.",
+            &["Memory/storage/network transfer cost is not inferred."],
+        )),
+        ("latency_throughput", unavailable_domain(
+            "not_calibrated",
+            "No latency/throughput calibration was supplied.",
+            &["Queueing behavior is not modeled."],
+        )),
+    ]);
+
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s(MODEL_SCHEMA)),
+        ("model_id", Json::s(MODEL_ID)),
+        ("model_version", Json::s(MODEL_VERSION)),
+        ("language", Json::s("Rattle (Rust dialect)")),
+        ("created_at_utc", Json::s(&time::utc_now())),
+        ("host_context", host_context),
+        ("domains", domains),
+        ("assumptions", strings_to_json(&[
+            "The calibrated cost per iteration is representative of the same host and workload.",
+            "Observations reflect a single host snapshot and are not authenticated physical truth.",
+        ])),
+        ("limitations", strings_to_json(&[
+            "Single-host, workload-specific model; general accuracy is UNVERIFIED.",
+            "No whole-program proof and no causal claim is made by this model.",
+            "Domains marked unavailable are not estimated or filled with synthetic values.",
+        ])),
+    ]))
+}
+
+/// Simulate target work units through the verified core primitive.
+pub fn simulate(model: &Json, target_work_units: u64) -> Result<Json, String> {
+    if model.get_str("schema_version") != Some(MODEL_SCHEMA) {
+        return Err(String::from("unsupported or missing Twin model schema"));
+    }
+    if target_work_units == 0 || target_work_units > MAX_WORK_UNITS {
+        return Err(format!("target work units must be in [1, {}]", MAX_WORK_UNITS));
+    }
+    let Some(cpu) = model.get("domains").and_then(|d| d.get("cpu")) else {
+        return Err(String::from("model has no cpu domain"));
+    };
+    let Some(cost_ps) = cpu.get("parameters").and_then(|p| p.get_u64("cost_ps_per_unit")) else {
+        return Err(String::from("model cpu domain is not calibrated"));
+    };
+    if cost_ps == 0 || cost_ps > MAX_COST_PS {
+        return Err(String::from("model cost_ps_per_unit outside verified core domain"));
+    }
+    let predicted = if target_work_units > 0 && target_work_units <= MAX_WORK_UNITS && cost_ps > 0 && cost_ps <= MAX_COST_PS {
+        lattice_core::predict_runtime_ns(target_work_units, cost_ps)
+    } else {
+        0
+    };
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s(SIMULATION_SCHEMA)),
+        ("model_id", Json::s(model.get_str("model_id").unwrap_or(MODEL_ID))),
+        ("model_version", Json::s(model.get_str("model_version").unwrap_or(MODEL_VERSION))),
+        ("model_hash_sha256", Json::s(&integrity::hash_document_hex(model))),
+        ("generated_at_utc", Json::s(&time::utc_now())),
+        ("target_work_units", Json::u(target_work_units)),
+        ("work_units_label", Json::s("deterministic LCG iterations")),
+        ("cost_ps_per_unit", Json::u(cost_ps)),
+        ("predicted_cpu_time_ns", Json::u(predicted)),
+        ("formula", Json::s("predicted_cpu_time_ns = floor(target_work_units * cost_ps_per_unit / 1000)")),
+        ("computed_by", Json::s("lattice_core::predict_runtime_ns (verified core contract)")),
+        ("availability", Json::s("available")),
+        ("epistemic_class", Json::s("SIMULATED")),
+        ("assumptions", cpu.get("assumptions").cloned().unwrap_or_else(|| Json::Arr(Vec::new()))),
+        ("limitations", cpu.get("limitations").cloned().unwrap_or_else(|| Json::Arr(Vec::new()))),
+        ("note", Json::s("The verified core proves the arithmetic primitive, not the physical validity or generality of the calibrated model.")),
+    ]))
+}
+
+/// Compare a simulation with an observed CPU time using verified core checks.
+pub fn validate_simulation(simulation: &Json, observed_ns: u64, tolerance_ppm: u64) -> Result<Json, String> {
+    if simulation.get_str("schema_version") != Some(SIMULATION_SCHEMA) {
+        return Err(String::from("unsupported or missing Twin simulation schema"));
+    }
+    if observed_ns == 0 || observed_ns > MAX_CPU_NS {
+        return Err(String::from("observed CPU time outside validation domain"));
+    }
+    if tolerance_ppm > MAX_TOLERANCE_PPM {
+        return Err(String::from("tolerance_ppm must be in [0, 1000000]"));
+    }
+    let Some(predicted_ns) = simulation.get_u64("predicted_cpu_time_ns") else {
+        return Err(String::from("simulation has no predicted_cpu_time_ns"));
+    };
+    if predicted_ns > MAX_CPU_NS {
+        return Err(String::from("predicted CPU time outside verified core domain"));
+    }
+    let error_ppm = if observed_ns > 0 && observed_ns <= MAX_CPU_NS && predicted_ns <= MAX_CPU_NS {
+        lattice_core::relative_error_ppm(observed_ns, predicted_ns)
+    } else {
+        0
+    };
+    let within = if observed_ns > 0 && observed_ns <= MAX_CPU_NS && predicted_ns <= MAX_CPU_NS && tolerance_ppm <= MAX_TOLERANCE_PPM {
+        lattice_core::within_tolerance_ppm(observed_ns, predicted_ns, tolerance_ppm)
+    } else {
+        false
+    };
+    let abs_error = lattice_core::abs_diff_u64(observed_ns, predicted_ns);
+    let signed_error = (observed_ns as i128) - (predicted_ns as i128);
+    let status = if within { "WITHIN_TOLERANCE" } else { "OUT_OF_TOLERANCE" };
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s(VALIDATION_SCHEMA)),
+        ("model_id", Json::s(simulation.get_str("model_id").unwrap_or(MODEL_ID))),
+        ("simulation_hash_sha256", Json::s(&integrity::hash_document_hex(simulation))),
+        ("validated_at_utc", Json::s(&time::utc_now())),
+        ("observed_cpu_time_ns", Json::u(observed_ns)),
+        ("predicted_cpu_time_ns", Json::u(predicted_ns)),
+        ("error_ns_observed_minus_predicted", Json::Num(format!("{}", signed_error))),
+        ("absolute_error_ns", Json::u(abs_error)),
+        ("relative_error_ppm", Json::u(error_ppm)),
+        ("tolerance_ppm", Json::u(tolerance_ppm)),
+        ("within_tolerance", Json::b(within)),
+        ("status", Json::s(status)),
+        ("computed_by", Json::s("lattice_core::relative_error_ppm and lattice_core::within_tolerance_ppm")),
+        ("epistemic_class", Json::s("DERIVED")),
+        ("note", Json::s("Tolerance is a declared engineering criterion for this run, not a physical law. WITHIN_TOLERANCE applies only to this workload, session and host.")),
+    ]))
+}
+
+/// Simulate a list of requested target sizes without mutating the model.
+pub fn what_if(model: &Json, targets: &[u64]) -> Result<Json, String> {
+    let mut results: Vec<Json> = Vec::new();
+    for target in targets {
+        results.push(simulate(model, *target)?);
+    }
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.twin_whatif.v2")),
+        ("model_id", Json::s(model.get_str("model_id").unwrap_or(MODEL_ID))),
+        ("model_hash_sha256", Json::s(&integrity::hash_document_hex(model))),
+        ("created_at_utc", Json::s(&time::utc_now())),
+        ("results", Json::Arr(results)),
+        ("epistemic_class", Json::s("SIMULATED")),
+    ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::observer;
+
+    #[test]
+    fn calibration_fits_measured_points_and_simulates() {
+        let points = Json::Arr(vec![Json::from_entries(vec![
+            ("work_units", Json::u(1000)),
+            ("cpu_time_ns", Json::u(500_000)),
+        ])]);
+        let calibration = fit_cpu_calibration(&points).expect("calibration");
+        assert_eq!(calibration.get_u64("cost_ps_per_unit"), Some(500_000));
+        let capture = observer::capture("twin-test");
+        let workload = Json::from_entries(vec![
+            ("workload", Json::s("cpu_integer_lcg")),
+            ("cpu_time_ns", Json::u(500_000)),
+        ]);
+        let model = build_model(&capture, &calibration, &workload).expect("model");
+        assert_eq!(model.get_str("schema_version"), Some(MODEL_SCHEMA));
+        let simulation = simulate(&model, 2_000_000).expect("simulation");
+        assert_eq!(simulation.get_u64("predicted_cpu_time_ns"), Some(1_000_000_000));
+        let validation = validate_simulation(&simulation, 1_050_000_000, 200_000).expect("validation");
+        assert_eq!(validation.get_str("status"), Some("WITHIN_TOLERANCE"));
+        assert_eq!(validation.get_u64("relative_error_ppm"), Some(47_619));
+        assert_eq!(validation.get_bool("within_tolerance"), Some(true));
+    }
+
+    #[test]
+    fn calibration_rejects_zero_and_out_of_range() {
+        let zero = Json::Arr(vec![Json::from_entries(vec![
+            ("work_units", Json::u(0)),
+            ("cpu_time_ns", Json::u(5)),
+        ])]);
+        assert!(fit_cpu_calibration(&zero).is_err());
+        let empty = Json::Arr(Vec::new());
+        assert!(fit_cpu_calibration(&empty).is_err());
+    }
+
+    #[test]
+    fn validation_out_of_tolerance_is_reported() {
+        let simulation = Json::from_entries(vec![
+            ("schema_version", Json::s(SIMULATION_SCHEMA)),
+            ("predicted_cpu_time_ns", Json::u(100)),
+        ]);
+        let result = validate_simulation(&simulation, 200, 100_000).expect("validation");
+        assert_eq!(result.get_str("status"), Some("OUT_OF_TOLERANCE"));
+        assert_eq!(result.get_bool("within_tolerance"), Some(false));
+    }
+}

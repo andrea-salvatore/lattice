@@ -1,0 +1,456 @@
+#![dialect(Rust)]
+
+//! Bounded deterministic workloads executed inside the Rattle process.
+//! CPU, memory, storage (dedicated temporary file) and loopback-only network
+//! workloads are real. GPU execution is reported unavailable because the
+//! Rattle application does not spawn external driver processes.
+
+use crate::json::Json;
+use crate::time;
+use crate::util;
+
+pub const MAX_CPU_ITERATIONS: u64 = 50_000_000;
+pub const DEFAULT_CPU_ITERATIONS: u64 = 5_000_000;
+pub const LCG_MULTIPLIER: u64 = 1_103_515_245;
+pub const LCG_INCREMENT: u64 = 12_345;
+pub const LCG_MASK: u64 = 0x7FFF_FFFF;
+
+pub fn run_lcg(iterations: u64, seed: u64) -> u64 {
+    let mut value = seed & LCG_MASK;
+    let mut index = 0u64;
+    while index < iterations {
+        value = (value.wrapping_mul(LCG_MULTIPLIER).wrapping_add(LCG_INCREMENT)) & LCG_MASK;
+        index += 1;
+    }
+    value
+}
+
+fn elapsed_since(start_cpu: Option<u64>, start_wall: u64) -> (Option<u64>, u64) {
+    let end_cpu = time::process_cpu_ns();
+    let end_wall = time::monotonic_ns();
+    let cpu = match (start_cpu, end_cpu) {
+        (Some(a), Some(b)) if b >= a => Some(b - a),
+        _ => None,
+    };
+    let wall = if end_wall >= start_wall { end_wall - start_wall } else { 0 };
+    (cpu, wall)
+}
+
+fn unavailable_result(kind: &str, units: u64, reason: &str) -> Json {
+    Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.workload_result.v2")),
+        ("workload", Json::s(kind)),
+        ("workload_version", Json::s("2.0.0")),
+        ("language", Json::s("Rattle (Rust dialect)")),
+        ("units", Json::u(units)),
+        ("availability", Json::s("unavailable")),
+        ("reason", Json::s(reason)),
+        ("host_effects", Json::s("none")),
+        ("epistemic", Json::s("UNAVAILABLE")),
+    ])
+}
+
+pub fn run_cpu(iterations: u64, seed: u64) -> Result<Json, String> {
+    if iterations == 0 || iterations > MAX_CPU_ITERATIONS {
+        return Err(format!("CPU iterations must be in [1, {}]", MAX_CPU_ITERATIONS));
+    }
+    let started_at = time::utc_now();
+    let start_wall = time::monotonic_ns();
+    let start_cpu = time::process_cpu_ns();
+    let checksum = run_lcg(iterations, seed);
+    let (cpu_ns, wall_ns) = elapsed_since(start_cpu, start_wall);
+    let cpu_text = match cpu_ns {
+        Some(value) => Json::u(value),
+        None => Json::Null,
+    };
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.workload_result.v2")),
+        ("workload", Json::s("cpu_integer_lcg")),
+        ("workload_version", Json::s("2.0.0")),
+        ("language", Json::s("Rattle (Rust dialect)")),
+        ("units", Json::u(iterations)),
+        ("iterations", Json::u(iterations)),
+        ("seed", Json::u(seed)),
+        ("checksum", Json::u(checksum)),
+        ("cpu_time_ns", cpu_text),
+        ("wall_time_ns", Json::u(wall_ns)),
+        ("started_at_utc", Json::s(&started_at)),
+        ("finished_at_utc", Json::s(&time::utc_now())),
+        ("measurement_scope", Json::s("in-process single-thread LCG loop; CLOCK_PROCESS_CPUTIME_ID and CLOCK_MONOTONIC deltas")),
+        ("availability", Json::s("available")),
+        ("host_effects", Json::s("bounded CPU work inside the LATTICE process only")),
+        ("epistemic", Json::s("OBSERVED")),
+        ("safety", Json::from_entries(vec![
+            ("bounded", Json::b(true)),
+            ("privileged_operations", Json::b(false)),
+            ("network_access", Json::b(false)),
+            ("file_writes", Json::b(false)),
+        ])),
+    ]))
+}
+
+pub fn run_memory(megabytes: u64, seed: u64, allow_intensive: bool) -> Result<Json, String> {
+    if megabytes == 0 || megabytes > 1024 {
+        return Err(String::from("memory workload size must be in [1, 1024] MiB"));
+    }
+    if megabytes > 64 && !allow_intensive {
+        return Err(String::from("memory workload above 64 MiB requires explicit --allow-intensive"));
+    }
+    let bytes = (megabytes as usize).saturating_mul(1024 * 1024);
+    let started_at = time::utc_now();
+    let start_wall = time::monotonic_ns();
+    let start_cpu = time::process_cpu_ns();
+    let mut buffer = vec![0u8; bytes];
+    let mut checksum = seed & 0xFF;
+    let mut index = 0usize;
+    while index < bytes {
+        let value = ((index as u64).wrapping_add(seed) & 0xFF) as u8;
+        buffer[index] = value;
+        checksum = checksum.wrapping_add(value as u64);
+        index += 1;
+    }
+    let (cpu_ns, wall_ns) = elapsed_since(start_cpu, start_wall);
+    let cpu_text = match cpu_ns { Some(value) => Json::u(value), None => Json::Null };
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.workload_result.v2")),
+        ("workload", Json::s("memory_touch")),
+        ("workload_version", Json::s("2.0.0")),
+        ("language", Json::s("Rattle (Rust dialect)")),
+        ("units", Json::u(megabytes)),
+        ("unit_name", Json::s("MiB")),
+        ("bytes", Json::u(bytes as u64)),
+        ("seed", Json::u(seed)),
+        ("checksum", Json::u(checksum)),
+        ("cpu_time_ns", cpu_text),
+        ("wall_time_ns", Json::u(wall_ns)),
+        ("started_at_utc", Json::s(&started_at)),
+        ("finished_at_utc", Json::s(&time::utc_now())),
+        ("measurement_scope", Json::s("single-thread byte-touch over an owned in-memory buffer")),
+        ("availability", Json::s("available")),
+        ("host_effects", Json::s("bounded anonymous memory allocation inside the LATTICE process only")),
+        ("epistemic", Json::s("OBSERVED")),
+        ("intensive_authorized", Json::b(allow_intensive)),
+        ("safety", Json::from_entries(vec![
+            ("bounded", Json::b(true)),
+            ("privileged_operations", Json::b(false)),
+            ("network_access", Json::b(false)),
+            ("file_writes", Json::b(false)),
+        ])),
+    ]))
+}
+
+pub fn run_storage(megabytes: u64, seed: u64, scratch_dir: &str, allow_intensive: bool) -> Result<Json, String> {
+    if megabytes == 0 || megabytes > 256 {
+        return Err(String::from("storage workload size must be in [1, 256] MiB"));
+    }
+    if megabytes > 64 && !allow_intensive {
+        return Err(String::from("storage workload above 64 MiB requires explicit --allow-intensive"));
+    }
+    util::ensure_dir(scratch_dir)?;
+    let bytes = (megabytes as usize).saturating_mul(1024 * 1024);
+    let filename = format!("workload_storage_{}_{}.bin", std::process::id(), seed);
+    let path = util::path_join(scratch_dir, &filename);
+    let started_at = time::utc_now();
+    let start_wall = time::monotonic_ns();
+    let start_cpu = time::process_cpu_ns();
+    let mut payload = vec![0u8; bytes];
+    let mut index = 0usize;
+    while index < bytes {
+        payload[index] = ((index as u64).wrapping_add(seed) & 0xFF) as u8;
+        index += 1;
+    }
+    let mut checksum = 0u64;
+    match std::fs::write(&path, payload.as_slice()) {
+        Ok(()) => {}
+        Err(error) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("storage workload write failed: {}", error));
+        }
+    }
+    match std::fs::read(&path) {
+        Ok(read_back) => {
+            let mut i = 0usize;
+            while i < read_back.len() {
+                checksum = checksum.wrapping_mul(131).wrapping_add(read_back[i] as u64);
+                i += 1;
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("storage workload read failed: {}", error));
+        }
+    }
+    let (cpu_ns, wall_ns) = elapsed_since(start_cpu, start_wall);
+    let cpu_text = match cpu_ns { Some(value) => Json::u(value), None => Json::Null };
+    let file_removed = !util::file_exists(&path);
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.workload_result.v2")),
+        ("workload", Json::s("storage_temp_file")),
+        ("workload_version", Json::s("2.0.0")),
+        ("language", Json::s("Rattle (Rust dialect)")),
+        ("units", Json::u(megabytes)),
+        ("unit_name", Json::s("MiB")),
+        ("bytes", Json::u(bytes as u64)),
+        ("seed", Json::u(seed)),
+        ("checksum", Json::u(checksum)),
+        ("cpu_time_ns", cpu_text),
+        ("wall_time_ns", Json::u(wall_ns)),
+        ("started_at_utc", Json::s(&started_at)),
+        ("finished_at_utc", Json::s(&time::utc_now())),
+        ("measurement_scope", Json::s("single-thread write and read-back of one bounded temporary file")),
+        ("availability", Json::s("available")),
+        ("host_effects", Json::s("one temporary file in the LATTICE data workload directory; removed before return")),
+        ("temporary_file_removed", Json::b(file_removed)),
+        ("epistemic", Json::s("OBSERVED")),
+        ("intensive_authorized", Json::b(allow_intensive)),
+        ("safety", Json::from_entries(vec![
+            ("bounded", Json::b(true)),
+            ("privileged_operations", Json::b(false)),
+            ("network_access", Json::b(false)),
+            ("writes_only_dedicated_directory", Json::b(true)),
+        ])),
+    ]))
+}
+
+pub fn run_network_loopback(datagrams: u64, seed: u64) -> Result<Json, String> {
+    if datagrams == 0 || datagrams > 100_000 {
+        return Err(String::from("loopback datagram count must be in [1, 100000]"));
+    }
+    let sender = match std::net::UdpSocket::bind("127.0.0.1:0") {
+        Ok(socket) => socket,
+        Err(error) => return Err(format!("loopback UDP bind failed: {}", error)),
+    };
+    let receiver = match std::net::UdpSocket::bind("127.0.0.1:0") {
+        Ok(socket) => socket,
+        Err(error) => return Err(format!("loopback UDP second bind failed: {}", error)),
+    };
+    let target = match receiver.local_addr() {
+        Ok(address) => address,
+        Err(error) => return Err(format!("loopback UDP address failed: {}", error)),
+    };
+    let started_at = time::utc_now();
+    let start_wall = time::monotonic_ns();
+    let start_cpu = time::process_cpu_ns();
+    let mut checksum = seed;
+    let mut buffer = [0u8; 64];
+    let mut sent: u64 = 0;
+    while sent < datagrams {
+        let tag = (sent.wrapping_add(seed) & 0xFF) as u8;
+        buffer[0] = tag;
+        buffer[1] = tag.wrapping_add(1);
+        match sender.send_to(&buffer, target) {
+            Ok(count) => {
+                if count != buffer.len() {
+                    return Err(String::from("loopback UDP sent unexpected byte count"));
+                }
+                match receiver.recv_from(&mut buffer) {
+                    Ok((received, _peer)) => {
+                        if received != 64 {
+                            return Err(String::from("loopback UDP received unexpected byte count"));
+                        }
+                        checksum = checksum.wrapping_mul(131).wrapping_add(buffer[0] as u64);
+                    }
+                    Err(error) => return Err(format!("loopback UDP receive failed: {}", error)),
+                }
+            }
+            Err(error) => return Err(format!("loopback UDP send failed: {}", error)),
+        }
+        sent += 1;
+    }
+    let (cpu_ns, wall_ns) = elapsed_since(start_cpu, start_wall);
+    let cpu_text = match cpu_ns { Some(value) => Json::u(value), None => Json::Null };
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.workload_result.v2")),
+        ("workload", Json::s("network_loopback_udp")),
+        ("workload_version", Json::s("2.0.0")),
+        ("language", Json::s("Rattle (Rust dialect)")),
+        ("units", Json::u(datagrams)),
+        ("unit_name", Json::s("datagrams")),
+        ("datagram_bytes", Json::u(64)),
+        ("seed", Json::u(seed)),
+        ("checksum", Json::u(checksum)),
+        ("cpu_time_ns", cpu_text),
+        ("wall_time_ns", Json::u(wall_ns)),
+        ("started_at_utc", Json::s(&started_at)),
+        ("finished_at_utc", Json::s(&time::utc_now())),
+        ("measurement_scope", Json::s("loopback-only 127.0.0.1 UDP send/receive pairs")),
+        ("availability", Json::s("available")),
+        ("host_effects", Json::s("local loopback UDP traffic only; no remote destination")),
+        ("epistemic", Json::s("OBSERVED")),
+        ("safety", Json::from_entries(vec![
+            ("bounded", Json::b(true)),
+            ("privileged_operations", Json::b(false)),
+            ("loopback_only", Json::b(true)),
+            ("file_writes", Json::b(false)),
+        ])),
+    ]))
+}
+
+pub fn run_concurrent(iterations_per_thread: u64, seed: u64) -> Result<Json, String> {
+    if iterations_per_thread == 0 || iterations_per_thread > 10_000_000 {
+        return Err(String::from("concurrent iterations per thread must be in [1, 10000000]"));
+    }
+    let started_at = time::utc_now();
+    let start_wall = time::monotonic_ns();
+    let start_cpu = time::process_cpu_ns();
+    let first_seed = seed;
+    let second_seed = seed.wrapping_add(1);
+    let (checksum_a, checksum_b) = std::thread::join(
+        move || run_lcg(iterations_per_thread, first_seed),
+        move || run_lcg(iterations_per_thread, second_seed),
+    );
+    let (cpu_ns, wall_ns) = elapsed_since(start_cpu, start_wall);
+    let cpu_text = match cpu_ns { Some(value) => Json::u(value), None => Json::Null };
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.workload_result.v2")),
+        ("workload", Json::s("concurrent_cpu_lcg")),
+        ("workload_version", Json::s("2.0.0")),
+        ("language", Json::s("Rattle (Rust dialect)")),
+        ("units", Json::u(iterations_per_thread)),
+        ("unit_name", Json::s("iterations_per_thread")),
+        ("threads", Json::u(2)),
+        ("seed", Json::u(seed)),
+        ("checksum", Json::u(checksum_a.wrapping_add(checksum_b))),
+        ("cpu_time_ns", cpu_text),
+        ("wall_time_ns", Json::u(wall_ns)),
+        ("started_at_utc", Json::s(&started_at)),
+        ("finished_at_utc", Json::s(&time::utc_now())),
+        ("measurement_scope", Json::s("two Rattle threads running independent deterministic LCG loops; joined before return")),
+        ("availability", Json::s("available")),
+        ("host_effects", Json::s("bounded multi-thread CPU work inside the LATTICE process only")),
+        ("epistemic", Json::s("OBSERVED")),
+        ("safety", Json::from_entries(vec![
+            ("bounded", Json::b(true)),
+            ("privileged_operations", Json::b(false)),
+            ("network_access", Json::b(false)),
+            ("file_writes", Json::b(false)),
+        ])),
+    ]))
+}
+
+pub fn run(kind: &str, units: u64, seed: u64, scratch_dir: &str, allow_intensive: bool) -> Result<Json, String> {
+    match kind {
+        "cpu" | "cpu_integer_lcg" => run_cpu(units, seed),
+        "memory" | "memory_touch" => run_memory(units, seed, allow_intensive),
+        "storage" | "storage_temp_file" => run_storage(units, seed, scratch_dir, allow_intensive),
+        "network" | "network_loopback_udp" => run_network_loopback(units, seed),
+        "concurrent" | "concurrent_cpu_lcg" => run_concurrent(units, seed),
+        "gpu" | "gpu_unavailable" => Ok(unavailable_result(
+            "gpu",
+            units,
+            "no GPU execution backend is linked into the Rattle application; external driver/runtime processes are not spawned and no synthetic result is produced",
+        )),
+        _ => Err(format!("unknown workload kind: {}", kind)),
+    }
+}
+
+pub fn list_kinds() -> Vec<Json> {
+    vec![
+        Json::from_entries(vec![
+            ("kind", Json::s("cpu")),
+            ("description", Json::s("deterministic integer LCG loop")),
+            ("units", Json::s("iterations")),
+            ("default_units", Json::u(DEFAULT_CPU_ITERATIONS)),
+            ("limit", Json::u(MAX_CPU_ITERATIONS)),
+            ("availability", Json::s("available")),
+        ]),
+        Json::from_entries(vec![
+            ("kind", Json::s("memory")),
+            ("description", Json::s("byte-touch over an owned memory buffer")),
+            ("units", Json::s("MiB")),
+            ("default_units", Json::u(8)),
+            ("limit", Json::u(1024)),
+            ("intensive_above", Json::u(64)),
+            ("availability", Json::s("available")),
+        ]),
+        Json::from_entries(vec![
+            ("kind", Json::s("storage")),
+            ("description", Json::s("write and read back one temporary file in the LATTICE workload directory")),
+            ("units", Json::s("MiB")),
+            ("default_units", Json::u(4)),
+            ("limit", Json::u(256)),
+            ("intensive_above", Json::u(64)),
+            ("availability", Json::s("available")),
+        ]),
+        Json::from_entries(vec![
+            ("kind", Json::s("network")),
+            ("description", Json::s("loopback-only 127.0.0.1 UDP send/receive")),
+            ("units", Json::s("datagrams")),
+            ("default_units", Json::u(100)),
+            ("limit", Json::u(100000)),
+            ("availability", Json::s("available")),
+        ]),
+        Json::from_entries(vec![
+            ("kind", Json::s("concurrent")),
+            ("description", Json::s("two Rattle threads running independent CPU loops")),
+            ("units", Json::s("iterations_per_thread")),
+            ("default_units", Json::u(500_000)),
+            ("limit", Json::u(10_000_000)),
+            ("availability", Json::s("available")),
+        ]),
+        Json::from_entries(vec![
+            ("kind", Json::s("gpu")),
+            ("description", Json::s("not executed by the Rattle application")),
+            ("units", Json::s("not_applicable")),
+            ("default_units", Json::u(0)),
+            ("limit", Json::u(0)),
+            ("availability", Json::s("unavailable")),
+            ("reason", Json::s("no GPU backend is linked; no external driver process is spawned")),
+        ]),
+    ]
+}
+
+pub fn observed_cpu_ns(result: &Json) -> Option<u64> {
+    result.get_u64("cpu_time_ns")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lcg_is_deterministic() {
+        assert_eq!(run_lcg(0, 42), 42);
+        assert_eq!(run_lcg(10, 0), run_lcg(10, 0));
+        assert_ne!(run_lcg(10, 0), run_lcg(10, 1));
+    }
+
+    #[test]
+    fn cpu_workload_reports_timing_and_bounds() {
+        let result = run_cpu(200_000, 7).expect("cpu workload");
+        assert_eq!(result.get_str("availability"), Some("available"));
+        assert_eq!(result.get_u64("iterations"), Some(200_000));
+        assert!(result.get_u64("wall_time_ns").is_some());
+        assert!(run_cpu(0, 0).is_err());
+        assert!(run_cpu(MAX_CPU_ITERATIONS + 1, 0).is_err());
+    }
+
+    #[test]
+    fn intensive_memory_requires_authorization() {
+        assert!(run_memory(65, 1, false).is_err());
+        assert!(run_memory(0, 1, true).is_err());
+    }
+
+    #[test]
+    fn gpu_is_explicitly_unavailable() {
+        let result = run("gpu", 1, 1, "/tmp", false).expect("unavailable document");
+        assert_eq!(result.get_str("availability"), Some("unavailable"));
+        assert_eq!(result.get_str("host_effects"), Some("none"));
+    }
+
+    #[test]
+    fn storage_workload_removes_temporary_file() {
+        let base = format!("/tmp/lattice-workload-test-{}", std::process::id());
+        let result = run_storage(1, 9, &base, false).expect("storage workload");
+        assert_eq!(result.get_bool("temporary_file_removed"), Some(true));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn loopback_network_is_bounded() {
+        let result = run_network_loopback(8, 3).expect("loopback workload");
+        assert_eq!(result.get_str("availability"), Some("available"));
+        assert_eq!(result.get_u64("units"), Some(8));
+    }
+}

@@ -1,0 +1,221 @@
+#![dialect(Rust)]
+
+//! Simulated-only fault injection laboratory. Faults are applied to abstract
+//! Digital Twin values, never to the host, kernel, devices, files or network.
+//! Every output carries `simulated_only: true` and `host_effects: none`.
+
+use crate::json::Json;
+use crate::time;
+
+pub const FAULT_SCHEMA: &str = "lattice.fault_simulation.v1";
+const MAX_MAGNITUDE_MILLI: u64 = 100_000;
+const MAX_BASELINE_NS: u64 = 1_000_000_000_000;
+
+fn scenario_catalog() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        ("delay", "adds deterministic slowdown to the simulated CPU prediction", "cpu"),
+        ("packet_loss", "marks simulated network transfer as lossy/unavailable", "network"),
+        ("buffer_corruption", "marks simulated in-memory data as corrupted", "memory"),
+        ("io_error", "marks simulated storage path as failing", "storage"),
+        ("resource_saturation", "simulates CPU contention slowdown", "cpu"),
+        ("component_unavailable", "simulates total unavailability of a component", "cpu"),
+        ("crash", "simulates an abrupt component failure", "cpu"),
+        ("malformed_input", "simulates rejection of malformed input", "validation"),
+    ]
+}
+
+pub fn list_scenarios() -> Json {
+    let mut items: Vec<Json> = Vec::new();
+    for (id, description, domain) in scenario_catalog() {
+        items.push(Json::from_entries(vec![
+            ("scenario_id", Json::s(id)),
+            ("description", Json::s(description)),
+            ("affected_domain", Json::s(domain)),
+            ("availability", Json::s("simulated_only")),
+            ("host_effects", Json::s("none")),
+        ]));
+    }
+    Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.fault_scenarios.v1")),
+        ("simulated_only", Json::b(true)),
+        ("host_effects", Json::s("none")),
+        ("scenarios", Json::Arr(items)),
+        ("note", Json::s("No real fault is injected. Scenarios transform Digital Twin predictions only.")),
+    ])
+}
+
+fn scenario_description(scenario_id: &str) -> Option<(&'static str, &'static str)> {
+    for (id, description, domain) in scenario_catalog() {
+        if id == scenario_id {
+            return Some((description, domain));
+        }
+    }
+    None
+}
+
+fn projected_doc(
+    scenario_id: &str,
+    description: &str,
+    domain: &str,
+    magnitude_milli: u64,
+    seed: u64,
+    baseline: Option<u64>,
+    projected: Option<u64>,
+    status: &str,
+    effect: &str,
+    assumptions: &[&str],
+    limitations: &[&str],
+) -> Json {
+    let mut assumptions_json: Vec<Json> = Vec::new();
+    for item in assumptions {
+        assumptions_json.push(Json::s(item));
+    }
+    let mut limitations_json: Vec<Json> = Vec::new();
+    for item in limitations {
+        limitations_json.push(Json::s(item));
+    }
+    Json::from_entries(vec![
+        ("schema_version", Json::s(FAULT_SCHEMA)),
+        ("scenario_id", Json::s(scenario_id)),
+        ("scenario_description", Json::s(description)),
+        ("affected_domain", Json::s(domain)),
+        ("parameters", Json::from_entries(vec![
+            ("magnitude_milli", Json::u(magnitude_milli)),
+            ("seed", Json::u(seed)),
+        ])),
+        ("baseline_predicted_cpu_time_ns", match baseline { Some(v) => Json::u(v), None => Json::Null }),
+        ("projected_cpu_time_ns", match projected { Some(v) => Json::u(v), None => Json::Null }),
+        ("projected_status", Json::s(status)),
+        ("projected_effect", Json::s(effect)),
+        ("simulated_only", Json::b(true)),
+        ("host_effects", Json::s("none")),
+        ("no_real_fault_injected", Json::b(true)),
+        ("target", Json::s("abstract Digital Twin simulation value")),
+        ("epistemic_class", Json::s("SIMULATED")),
+        ("created_at_utc", Json::s(&time::utc_now())),
+        ("assumptions", Json::Arr(assumptions_json)),
+        ("limitations", Json::Arr(limitations_json)),
+        ("note", Json::s("Simulation only: no process, kernel, device, file or network was affected. Projected values are not observations.")),
+    ])
+}
+
+/// Simulate a fault scenario against a Twin simulation document.
+pub fn simulate(simulation: &Json, scenario_id: &str, magnitude_milli: u64, seed: u64) -> Result<Json, String> {
+    if simulation.get_str("schema_version") != Some("lattice.twin_simulation.v2") {
+        return Err(String::from("fault simulation requires a Twin simulation v2 document"));
+    }
+    if magnitude_milli > MAX_MAGNITUDE_MILLI {
+        return Err(format!("magnitude_milli must be in [0, {}]", MAX_MAGNITUDE_MILLI));
+    }
+    let Some((description, domain)) = scenario_description(scenario_id) else {
+        return Err(format!("unknown fault scenario: {}", scenario_id));
+    };
+    let Some(predicted) = simulation.get_u64("predicted_cpu_time_ns") else {
+        return Err(String::from("simulation has no predicted_cpu_time_ns"));
+    };
+    if predicted > MAX_BASELINE_NS {
+        return Err(String::from("baseline prediction outside fault simulation domain"));
+    }
+    let common_assumptions = ["The Twin baseline is a SIMULATED estimate, not an observation."];
+    let common_limitations = ["Abstract scenario model only; does not estimate real failure probabilities or physical damage."];
+    match scenario_id {
+        "delay" => {
+            let factor = 1000u128 + magnitude_milli as u128;
+            let value = ((predicted as u128) * factor / 1000u128) as u64;
+            Ok(projected_doc(
+                scenario_id, description, domain, magnitude_milli, seed,
+                Some(predicted), Some(value), "simulated_delay",
+                "simulated CPU time increased by the declared slowdown factor",
+                &common_assumptions,
+                &common_limitations,
+            ))
+        }
+        "resource_saturation" => {
+            let factor = 1000u128 + (magnitude_milli as u128) * 2u128;
+            let value = ((predicted as u128) * factor / 1000u128) as u64;
+            Ok(projected_doc(
+                scenario_id, description, domain, magnitude_milli, seed,
+                Some(predicted), Some(value), "simulated_contention",
+                "simulated CPU contention applies twice the declared magnitude",
+                &common_assumptions,
+                &common_limitations,
+            ))
+        }
+        "component_unavailable" => Ok(projected_doc(
+            scenario_id, description, domain, magnitude_milli, seed,
+            Some(predicted), None, "unavailable",
+            "simulated CPU component unavailable: no prediction is produced",
+            &common_assumptions,
+            &common_limitations,
+        )),
+        "crash" => Ok(projected_doc(
+            scenario_id, description, domain, magnitude_milli, seed,
+            Some(predicted), None, "simulated_crash",
+            "simulated abrupt failure: execution outcome is unavailable",
+            &common_assumptions,
+            &common_limitations,
+        )),
+        "malformed_input" => Ok(projected_doc(
+            scenario_id, description, domain, magnitude_milli, seed,
+            Some(predicted), None, "rejected",
+            "simulated malformed input rejected by validation",
+            &common_assumptions,
+            &common_limitations,
+        )),
+        "packet_loss" => Ok(projected_doc(
+            scenario_id, description, domain, magnitude_milli, seed,
+            Some(predicted), Some(predicted), "domain_degraded",
+            "simulated network loss; CPU prediction unchanged, network domain unavailable",
+            &common_assumptions,
+            &common_limitations,
+        )),
+        "io_error" => Ok(projected_doc(
+            scenario_id, description, domain, magnitude_milli, seed,
+            Some(predicted), Some(predicted), "domain_degraded",
+            "simulated storage IO error; CPU prediction unchanged, storage domain failing",
+            &common_assumptions,
+            &common_limitations,
+        )),
+        "buffer_corruption" => Ok(projected_doc(
+            scenario_id, description, domain, magnitude_milli, seed,
+            Some(predicted), Some(predicted), "data_flagged_unreliable",
+            "simulated buffer corruption flags data as unreliable; host state is untouched",
+            &common_assumptions,
+            &common_limitations,
+        )),
+        _ => Err(format!("unhandled fault scenario: {}", scenario_id)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_simulation() -> Json {
+        Json::from_entries(vec![
+            ("schema_version", Json::s("lattice.twin_simulation.v2")),
+            ("predicted_cpu_time_ns", Json::u(1_000_000)),
+        ])
+    }
+
+    #[test]
+    fn scenario_catalog_is_simulated_only() {
+        let catalog = list_scenarios();
+        assert_eq!(catalog.get_bool("simulated_only"), Some(true));
+        assert_eq!(catalog.get_array("scenarios").map(|a| a.len()), Some(8));
+    }
+
+    #[test]
+    fn delay_multiplies_and_reports_no_host_effects() {
+        let result = simulate(&sample_simulation(), "delay", 500, 1).expect("delay");
+        assert_eq!(result.get_u64("projected_cpu_time_ns"), Some(1_500_000));
+        assert_eq!(result.get_str("host_effects"), Some("none"));
+        assert_eq!(result.get_bool("simulated_only"), Some(true));
+        assert_eq!(result.get_str("epistemic_class"), Some("SIMULATED"));
+    }
+
+    #[test]
+    fn unknown_scenario_is_rejected() {
+        assert!(simulate(&sample_simulation(), "real_damage", 1, 1).is_err());
+    }
+}

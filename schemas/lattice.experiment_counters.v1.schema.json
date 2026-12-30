@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LATTICE Experiment Counters Bundle v1",
+  "description": "Ordered pair of /proc/stat snapshots (pre and post workload) belonging to the same session and system.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "session_id",
+    "system_id",
+    "description",
+    "snapshots",
+    "epistemic_class"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "lattice.experiment_counters.v1"
+    },
+    "session_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "system_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1
+    },
+    "epistemic_class": {
+      "const": "OBSERVED"
+    },
+    "snapshots": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {
+        "description": "Each item must also satisfy schemas/lattice.observer.counter_snapshot.v1.schema.json.",
+        "type": "object",
+        "required": [
+          "schema_version",
+          "snapshot_id",
+          "sequence",
+          "session_id",
+          "system_id",
+          "timestamp_utc",
+          "monotonic_ns",
+          "source",
+          "adapter",
+          "adapter_version",
+          "epistemic_class",
+          "availability",
+          "error",
+          "quality",
+          "raw_excerpt",
+          "fields",
+          "source_status"
+        ],
+        "properties": {
+          "schema_version": {
+            "const": "lattice.observer.counter_snapshot.v1"
+          },
+          "snapshot_id": {
+            "type": "string"
+          },
+          "sequence": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "system_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "timestamp_utc": {
+            "type": "string"
+          },
+          "monotonic_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1
+          },
+          "adapter": {
+            "type": "string",
+            "minLength": 1
+          },
+          "adapter_version": {
+            "type": "string",
+            "minLength": 1
+          },
+          "epistemic_class": {
+            "const": "OBSERVED"
+          },
+          "availability": {
+            "enum": [
+              "available",
+              "unavailable",
+              "degraded",
+              "error",
+              "unsupported"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quality": {
+            "type": "string",
+            "minLength": 1
+          },
+          "raw_excerpt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fields": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "source_status": {
+            "type": "array"
+          }
+        }
+      }
+    }
+  }
+}

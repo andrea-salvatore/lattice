@@ -1,0 +1,306 @@
+#![dialect(Rust)]
+
+//! English Markdown report renderer for executed LATTICE evidence.
+//! Every number in the report comes from the supplied JSON documents; the
+//! renderer does not invent, estimate or upgrade epistemic labels.
+
+use crate::json::Json;
+
+fn line(out: &mut String, text: &str) {
+    out.push_str(text);
+    out.push('\n');
+}
+
+fn cell_text(text: &str) -> String {
+    let escaped = text.replace("|", "\\|").replace("\n", " ");
+    if escaped.is_empty() { String::from("—") } else { escaped }
+}
+
+fn cell(value: Option<&Json>) -> String {
+    match value {
+        None => String::from("—"),
+        Some(item) => match item {
+            Json::Null => String::from("—"),
+            Json::Str(text) => cell_text(text),
+            Json::Bool(flag) => String::from(if *flag { "true" } else { "false" }),
+            Json::Num(text) => text.clone(),
+            _ => cell_text(&item.canonical()),
+        },
+    }
+}
+
+fn fmt_ns(ns: u64) -> String {
+    format!("{} ns ({}.{:03} ms)", ns, ns / 1_000_000, (ns / 1_000) % 1000)
+}
+
+fn fmt_ppm(ppm: u64) -> String {
+    format!("{} ppm ({}.{:02}%)", ppm, ppm / 10_000, (ppm / 100) % 100)
+}
+
+fn opt_fmt_ns(value: Option<u64>) -> String {
+    match value {
+        Some(ns) => fmt_ns(ns),
+        None => String::from("unavailable"),
+    }
+}
+
+fn opt_fmt_ppm(value: Option<u64>) -> String {
+    match value {
+        Some(ppm) => fmt_ppm(ppm),
+        None => String::from("unavailable"),
+    }
+}
+
+fn opt_u(value: Option<u64>) -> String {
+    match value {
+        Some(number) => format!("{}", number),
+        None => String::from("—"),
+    }
+}
+
+fn strings_from(doc: &Json, key: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(items) = doc.get_array(key) {
+        for item in items {
+            if let Some(text) = item.as_str() {
+                out.push(String::from(text));
+            }
+        }
+    }
+    out
+}
+
+/// Render the single-host Hardware Reality vs Digital Twin demonstration report.
+pub fn render_demo_report(data: &Json) -> Result<String, String> {
+    let capture = data.get("capture").ok_or("demo data missing capture")?;
+    let validation = data.get("validation").ok_or("demo data missing validation")?;
+    let model = data.get("model").ok_or("demo data missing model")?;
+    let simulation = data.get("simulation").ok_or("demo data missing simulation")?;
+    let experiment = data.get("experiment").ok_or("demo data missing experiment")?;
+    let calibration = data.get("calibration").ok_or("demo data missing calibration")?;
+    let core_validation = data.get("core_validation").ok_or("demo data missing core_validation")?;
+    let system = capture.get("system").cloned().unwrap_or_else(Json::object);
+    let inventory = capture.get("inventory").cloned().unwrap_or_else(Json::object);
+    let cpu = inventory.get("cpu").cloned().unwrap_or_else(Json::object);
+    let memory = inventory.get("memory").cloned().unwrap_or_else(Json::object);
+    let thermal = inventory.get("thermal").cloned().unwrap_or_else(Json::object);
+    let storage = inventory.get("storage").cloned().unwrap_or_else(Json::object);
+    let network = inventory.get("network").cloned().unwrap_or_else(Json::object);
+    let gpu = inventory.get("gpu").cloned().unwrap_or_else(Json::object);
+    let privileges = inventory.get("privileges").cloned().unwrap_or_else(Json::object);
+
+    let session_id = data.get_str("session_id").unwrap_or("unknown");
+    let tolerance_ppm = data.get_u64("tolerance_ppm").unwrap_or(0);
+    let predicted_ns = simulation.get_u64("predicted_cpu_time_ns").unwrap_or(0);
+    let observed_ns = validation.get_u64("observed_cpu_time_ns").unwrap_or(0);
+    let error_ppm = validation.get_u64("relative_error_ppm").unwrap_or(0);
+    let status = validation.get_str("status").unwrap_or("UNKNOWN");
+    let target_units = simulation.get_u64("target_work_units").unwrap_or(0);
+
+    let mut out = String::new();
+    line(&mut out, "# LATTICE — Hardware Reality vs Digital Twin");
+    line(&mut out, "");
+    line(&mut out, "Single-host demonstration executed by the Rattle terminal application.");
+    line(&mut out, "");
+    line(&mut out, &format!("- **Session ID:** `{}`", session_id));
+    line(&mut out, &format!("- **System ID (pseudonymous):** `{}`", data.get_str("system_id").unwrap_or("unknown")));
+    line(&mut out, &format!("- **Capture timestamp (UTC):** `{}`", capture.get_str("captured_at_utc").unwrap_or("unknown")));
+    line(&mut out, &format!("- **Generated at (UTC):** `{}`", data.get_str("generated_at_utc").unwrap_or("unknown")));
+    line(&mut out, &format!("- **Rattle core version:** `{}`", data.get_str("core_version").unwrap_or("lattice_core/1.0.0")));
+    line(&mut out, &format!("- **Language:** `{}`", "Rattle (Rust dialect)"));
+    line(&mut out, "- **Scope:** end-to-end single-host demonstration on a bounded deterministic workload. It is not a universal benchmark, not a general Digital Twin accuracy claim and not a whole-program proof.");
+    line(&mut out, "");
+
+    line(&mut out, "## 1. Quantitative summary");
+    line(&mut out, "");
+    line(&mut out, "The Digital Twin estimates the CPU time of a deterministic workload by calibrating its cost per iteration on this host. The estimate is compared with the CPU time measured in a separate execution of the same workload.");
+    line(&mut out, "");
+    line(&mut out, "| Item | Value |");
+    line(&mut out, "|---|---|");
+    line(&mut out, &format!("| Target workload | {} iterations |", target_units));
+    line(&mut out, &format!("| Simulated CPU time (Twin) | {} |", fmt_ns(predicted_ns)));
+    line(&mut out, &format!("| Observed CPU time | {} |", fmt_ns(observed_ns)));
+    line(&mut out, &format!("| Error (observed − simulated) | {} ns |", validation.get("error_ns_observed_minus_predicted").map(|v| cell(Some(v))).unwrap_or_else(|| String::from("0"))));
+    line(&mut out, &format!("| Absolute relative error | {} |", fmt_ppm(error_ppm)));
+    line(&mut out, &format!("| Declared engineering tolerance | {} |", fmt_ppm(tolerance_ppm)));
+    line(&mut out, &format!("| Comparison outcome | **{}** |", status));
+    line(&mut out, &format!("| Demo elapsed wall time | {} ms |", data.get_u64("elapsed_ms").unwrap_or(0)));
+    line(&mut out, "");
+    line(&mut out, "> The tolerance is an engineering criterion declared before execution for this demonstration, not a physical law and not a proof of model correctness. A `WITHIN_TOLERANCE` outcome applies only to this workload, this session and this host. The verified core proves the integer comparison primitive, not the engineering adequacy of the threshold.");
+    line(&mut out, "");
+
+    line(&mut out, "## 2. Observed hardware and system");
+    line(&mut out, "");
+    line(&mut out, "| Item | Value |");
+    line(&mut out, "|---|---|");
+    line(&mut out, &format!("| OS | {} |", cell(system.get("os_name"))));
+    line(&mut out, &format!("| Kernel | `{}` |", cell(system.get("kernel"))));
+    line(&mut out, &format!("| Architecture | `{}` |", cell(system.get("architecture"))));
+    line(&mut out, &format!("| Hostname | {} |", cell(system.get("hostname"))));
+    line(&mut out, &format!("| CPU model | {} |", cell(cpu.get("model"))));
+    line(&mut out, &format!("| Logical cores | {} |", cell(cpu.get("logical_count"))));
+    line(&mut out, &format!("| Online cores | {} |", cell(cpu.get("online_count"))));
+    line(&mut out, &format!("| Frequency current | {} kHz |", opt_u(cpu.get_u64("frequency_current_khz"))));
+    line(&mut out, &format!("| Frequency max | {} kHz |", opt_u(cpu.get_u64("frequency_max_khz"))));
+    line(&mut out, &format!("| Memory total | {} KiB |", opt_u(memory.get_u64("total_kib"))));
+    line(&mut out, &format!("| Memory available | {} KiB |", opt_u(memory.get_u64("available_kib"))));
+    line(&mut out, &format!("| Memory used (verified core derivation) | {} KiB |", opt_u(memory.get_u64("used_kib_derived"))));
+    line(&mut out, &format!("| Thermal max | {} milli-°C |", opt_u(thermal.get_u64("max_temp_milli_c"))));
+    line(&mut out, &format!("| Block-device total | {} bytes |", opt_u(storage.get_u64("block_device_total_bytes"))));
+    line(&mut out, &format!("| Network interfaces | {} |", opt_u(network.get_u64("interface_count"))));
+    line(&mut out, &format!("| GPU telemetry | {} |", cell(gpu.get("gpu_telemetry"))));
+    line(&mut out, &format!("| Observer euid | {} (root: {}) |", opt_u(privileges.get_u64("euid")), cell(privileges.get("is_root"))));
+    line(&mut out, "");
+    line(&mut out, "Missing or inaccessible values remain `null`/`unavailable` and are never converted to zero. Hostname and machine-id are not emitted in clear text; `system_id` is a SHA-256 pseudonym. MAC addresses and serial numbers are not collected.");
+    line(&mut out, "");
+
+    line(&mut out, "### Core validation of observations");
+    line(&mut out, "");
+    line(&mut out, &format!("Validation summary: accepted **{}**, unavailable **{}**, out of bounds **{}**, ok **{}**.",
+        core_validation.get_u64("accepted").unwrap_or(0),
+        core_validation.get_u64("unavailable").unwrap_or(0),
+        core_validation.get_u64("out_of_bounds").unwrap_or(0),
+        cell(core_validation.get("ok"))));
+    line(&mut out, "");
+    line(&mut out, "| Metric | Value | Unit | Availability | Quality | Bound | Core validation |");
+    line(&mut out, "|---|---:|---|---|---|---:|---|");
+    if let Some(observations) = capture.get_array("observations") {
+        for item in observations {
+            line(&mut out, &format!(
+                "| `{}` | {} | {} | {} | {} | {} | {} |",
+                cell(item.get("metric")),
+                cell(item.get("value")),
+                cell(item.get("unit")),
+                cell(item.get("availability")),
+                cell(item.get("quality")),
+                opt_u(item.get_u64("validation_bound")),
+                cell(item.get("validation_status")),
+            ));
+        }
+    }
+    line(&mut out, "");
+    if let Some(relations) = inventory.get("relations") {
+        line(&mut out, "Relationship checks between observations:");
+        line(&mut out, "");
+        if let Some(map) = relations.as_object() {
+            for (name, value) in map {
+                line(&mut out, &format!("- `{}`: **{}**", name, cell(Some(value))));
+            }
+        }
+        line(&mut out, "");
+    }
+
+    line(&mut out, "## 3. Digital Twin model and simulation");
+    line(&mut out, "");
+    line(&mut out, &format!("- **Model:** `{}` version `{}`", model.get_str("model_id").unwrap_or("unknown"), model.get_str("model_version").unwrap_or("unknown")));
+    line(&mut out, &format!("- **Model definition hash:** `{}`", data.get_str("model_hash_sha256").unwrap_or("unknown")));
+    line(&mut out, &format!("- **Calibration workload:** {} iterations; observed CPU time {}", data.get_u64("calibration_iterations").unwrap_or(0), fmt_ns(data.get("calibration_workload").and_then(|w| w.get_u64("cpu_time_ns")).unwrap_or(0))));
+    line(&mut out, &format!("- **Calibrated cost:** {} ps per iteration", calibration.get_u64("cost_ps_per_unit").unwrap_or(0)));
+    line(&mut out, &format!("- **Calibration method:** {}", calibration.get_str("method").unwrap_or("unknown")));
+    line(&mut out, &format!("- **Target simulation:** {} iterations → {}", target_units, fmt_ns(predicted_ns)));
+    line(&mut out, &format!("- **Computation:** `{}` via `{}`", simulation.get_str("formula").unwrap_or("unknown"), simulation.get_str("computed_by").unwrap_or("unknown")));
+    line(&mut out, &format!("- **Simulation epistemic class:** `{}`", simulation.get_str("epistemic_class").unwrap_or("SIMULATED")));
+    line(&mut out, "");
+    line(&mut out, "Domain availability:");
+    line(&mut out, "");
+    line(&mut out, "| Domain | Availability | Epistemic class | Reason |");
+    line(&mut out, "|---|---|---|---|");
+    if let Some(domains) = model.get_object("domains") {
+        for (name, domain) in domains {
+            line(&mut out, &format!("| `{}` | {} | {} | {} |", name, cell(domain.get("availability")), cell(domain.get("epistemic_class")), cell(domain.get("reason"))));
+        }
+    }
+    line(&mut out, "");
+    line(&mut out, "Declared model assumptions:");
+    line(&mut out, "");
+    for item in strings_from(model, "assumptions") {
+        line(&mut out, &format!("- {}", item));
+    }
+    line(&mut out, "");
+    line(&mut out, "Declared model limitations:");
+    line(&mut out, "");
+    for item in strings_from(model, "limitations") {
+        line(&mut out, &format!("- {}", item));
+    }
+    line(&mut out, "");
+
+    line(&mut out, "## 4. Controlled experiment");
+    line(&mut out, "");
+    line(&mut out, &format!("- **Experiment ID:** `{}`", experiment.get_str("experiment_id").unwrap_or("unknown")));
+    line(&mut out, &format!("- **Objective:** {}", experiment.get_str("objective").unwrap_or("unknown")));
+    line(&mut out, &format!("- **Workload:** `{}` — {} units, seed {}", experiment.get("workload").and_then(|w| w.get_str("workload")).unwrap_or("unknown"), experiment.get("workload").and_then(|w| w.get_u64("units")).unwrap_or(0), experiment.get("workload").and_then(|w| w.get_u64("seed")).unwrap_or(0)));
+    line(&mut out, &format!("- **Checksum:** {}", experiment.get("workload").and_then(|w| w.get_u64("checksum")).map(|v| format!("{}", v)).unwrap_or_else(|| String::from("unavailable"))));
+    line(&mut out, &format!("- **Observed process CPU time:** {}", opt_fmt_ns(experiment.get("workload").and_then(|w| w.get_u64("cpu_time_ns")))));
+    line(&mut out, &format!("- **Observed wall time:** {}", opt_fmt_ns(experiment.get("workload").and_then(|w| w.get_u64("wall_time_ns")))));
+    line(&mut out, &format!("- **Reported elapsed wall time:** {}", fmt_ns(data.get_u64("elapsed_ms").unwrap_or(0).saturating_mul(1_000_000))));
+    line(&mut out, &format!("- **Host busy ratio during experiment window:** {}", opt_fmt_ppm(experiment.get("counter_derivation").and_then(|d| d.get_u64("host_busy_ppm_during_window")))));
+    line(&mut out, &format!("- **Counter derivation:** {}", experiment.get("counter_derivation").and_then(|d| d.get_str("status")).unwrap_or("unavailable")));
+    line(&mut out, "");
+    line(&mut out, "The workload ran as an in-process bounded Rattle loop. Process CPU time comes from `CLOCK_PROCESS_CPUTIME_ID`; host counters are aggregate `/proc/stat` snapshots taken before and after the workload.");
+    line(&mut out, "");
+    let limitations = experiment.get_array("limitations").cloned().unwrap_or_else(|| Vec::new());
+    if !limitations.is_empty() {
+        line(&mut out, "Experiment limitations:");
+        line(&mut out, "");
+        for item in limitations {
+            line(&mut out, &format!("- {}", cell(Some(&item))));
+        }
+        line(&mut out, "");
+    }
+
+    line(&mut out, "## 5. Integrity and verification");
+    line(&mut out, "");
+    line(&mut out, &format!("- **Certificate copied into bundle:** **{}**", if data.get_bool("certificate_copied") == Some(true) { "yes" } else { "no" }));
+    line(&mut out, &format!("- **Certificate status check:** ok **{}**, checked files **{}**", cell(data.get("certificate_ok")), opt_u(data.get_u64("certificate_checked_files"))));
+    line(&mut out, &format!("- **Core contracts recorded by certificate:** {} functions, {} ensures clauses", opt_u(data.get_u64("certificate_contract_functions")), opt_u(data.get_u64("certificate_ensures_clauses"))));
+    line(&mut out, "- **Bundle integrity:** all files in this directory except the manifest itself are hashed with SHA-256 and committed by a domain-separated padded Merkle tree in `integrity_manifest.v1.json`.");
+    line(&mut out, "- **Trust boundary:** manifests and Merkle roots detect change relative to the manifest; they are not signatures and do not establish authenticity without an external trusted root. Only enumerated core contracts are PROVED; application modules are TESTED; physical truth of observations, general Twin accuracy and causality remain UNVERIFIED/ASSUMED.");
+    line(&mut out, "");
+    line(&mut out, "## 6. Epistemic summary");
+    line(&mut out, "");
+    line(&mut out, "| Label | Meaning in this bundle |");
+    line(&mut out, "|---|---|");
+    line(&mut out, "| `OBSERVED` | Direct read-only `/proc` and `/sys` readings and measured workload CPU/wall timings. Kernel truthfulness is assumed, not proved. |");
+    line(&mut out, "| `DERIVED` | Memory used, host busy ratio, calibration cost, relative error and tolerance decision computed by verified core primitives. |");
+    line(&mut out, "| `SIMULATED` | Twin prediction for the target workload; not an observation. |");
+    line(&mut out, "| `PROVED` | Only the enumerated Rattle/AnTT contracts of `lattice_core`; not the observer, CLI, storage, report renderer or whole application. |");
+    line(&mut out, "| `TESTED` | Rattle application behavior covered by the test suite; not formally verified. |");
+    line(&mut out, "| `UNVERIFIED` | Physical authenticity, general model validity, whole-program functional proof and causal claims. |");
+    line(&mut out, "");
+    Ok(out)
+}
+
+/// Render a compact Markdown session summary from stored session metadata.
+pub fn render_session_report(session: &Json, counts: &Json) -> String {
+    let mut out = String::new();
+    line(&mut out, &format!("# LATTICE Session {}", session.get_str("label").unwrap_or("report")));
+    line(&mut out, "");
+    line(&mut out, &format!("- Session ID: `{}`", session.get_str("session_id").unwrap_or("unknown")));
+    line(&mut out, &format!("- Status: `{}`", session.get_str("status").unwrap_or("unknown")));
+    line(&mut out, &format!("- Created at (UTC): `{}`", session.get_str("created_at_utc").unwrap_or("unknown")));
+    line(&mut out, &format!("- Host system ID: `{}`", session.get_str("host_system_id").unwrap_or("unavailable")));
+    line(&mut out, "");
+    line(&mut out, "## Stored record counts");
+    line(&mut out, "");
+    if let Some(map) = counts.as_object() {
+        for (name, value) in map {
+            line(&mut out, &format!("- {}: {}", name, cell(Some(value))));
+        }
+    }
+    line(&mut out, "");
+    line(&mut out, "This summary describes stored records only. It does not assert causality or physical truth.");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_escapes_cells_and_formats_numbers() {
+        assert_eq!(cell_text("a|b\nc"), "a\\|b c");
+        assert_eq!(fmt_ppm(33_216), "33216 ppm (3.32%)");
+        assert_eq!(fmt_ns(2_040_076_000), "2040076000 ns (2040.076 ms)");
+        assert_eq!(cell(Some(&Json::Null)), "—");
+    }
+}

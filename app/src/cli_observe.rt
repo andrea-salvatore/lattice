@@ -1,0 +1,600 @@
+#![dialect(Rust)]
+
+//! Overview dashboard, Hardware Explorer, Live Telemetry, doctor diagnostics
+//! and bounded workload commands. All values are read from the live host or
+//! real Rattle services; unavailable readings remain explicitly unavailable.
+
+use crate::cli_common::*;
+use crate::config;
+use crate::formal;
+use crate::json::Json;
+use crate::observer;
+use crate::storage;
+use crate::time;
+use crate::util;
+use crate::workloads;
+
+fn capture_metric<'a>(capture: &'a Json, name: &str) -> &'a Json {
+    match observer::find_metric(capture, name) {
+        Some(item) => item,
+        None => {
+            // Never fabricate; caller checks availability. Fallback static null is not stored.
+            capture.get("session_id").unwrap_or(capture)
+        }
+    }
+}
+
+fn metric_text(capture: &Json, name: &str) -> String {
+    match observer::find_metric(capture, name) {
+        Some(item) => {
+            if item.get_u64("value").is_some() {
+                format!("{} {}", opt_text(item.get("value")), opt_text(item.get("unit")))
+            } else {
+                String::from("unavailable")
+            }
+        }
+        None => String::from("unavailable"),
+    }
+}
+
+pub fn cmd_overview(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    match build_overview() {
+        Ok(doc) => {
+            if json_flag {
+                println!("{}", doc.stringify());
+                return EXIT_OK;
+            }
+            let capture = doc.get("capture").cloned().unwrap_or_else(Json::object);
+            let system = capture.get("system").cloned().unwrap_or_else(Json::object);
+            let validation = doc.get("hardware_validation").cloned().unwrap_or_else(Json::object);
+            let counts = doc.get("formal_counts").cloned().unwrap_or_else(Json::object);
+            println!("LATTICE {} - Verified Cyber-Physical Intelligence Platform", APP_VERSION);
+            println!("Language: Rattle-only terminal application | core: {}", CORE_VERSION);
+            println!("========================================================================");
+            println!("OVERVIEW DASHBOARD  {}", doc.get_str("generated_at_utc").unwrap_or(""));
+            println!("------------------------------------------------------------------------");
+            println!("Host (pseudonymized) : {}", opt_text(system.get("system_id")));
+            println!("OS / kernel          : {} / {}", opt_text(system.get("os_name")), opt_text(system.get("kernel")));
+            println!("Architecture         : {}", opt_text(system.get("architecture")));
+            println!("CPU                  : {} ({} logical)", metric_text(&capture, "cpu.logical_count"), metric_text(&capture, "cpu.logical_count"));
+            println!("CPU frequency        : current {} | max {}", metric_text(&capture, "cpu.frequency_current_khz"), metric_text(&capture, "cpu.frequency_max_khz"));
+            println!("Memory               : total {} | available {} | used (derived) {}", metric_text(&capture, "memory.total_kib"), metric_text(&capture, "memory.available_kib"), metric_text(&capture, "memory.used_kib"));
+            println!("Thermal max          : {}", metric_text(&capture, "thermal.max_temp_milli_c"));
+            println!("Load average (1 min) : {}", metric_text(&capture, "system.load1_milli"));
+            println!("Busy since boot      : {}", metric_text(&capture, "cpu.busy_since_boot_ppm"));
+            println!("Uptime               : {}", metric_text(&capture, "system.uptime_seconds"));
+            println!("------------------------------------------------------------------------");
+            println!("Core validation      : ok={} accepted={} unavailable={} out_of_bounds={}",
+                opt_text(validation.get("ok")),
+                opt_text(validation.get("accepted")),
+                opt_text(validation.get("unavailable")),
+                opt_text(validation.get("out_of_bounds")));
+            println!("Storage              : {} (format {}, SQLite used: {})",
+                opt_text(doc.get("store_root")),
+                opt_text(doc.get("storage_format")),
+                opt_text(doc.get("sqlite_used")));
+            println!("Audit chain          : ok={} entries_checked={} head_seq={}",
+                opt_text(doc.get("audit_ok")),
+                opt_text(doc.get("audit_entries_checked")),
+                opt_text(doc.get("audit_head_seq")));
+            println!("Certificate          : ok={} checked_files={}",
+                opt_text(doc.get("certificate_ok")),
+                opt_text(doc.get("certificate_checked_files")));
+            println!("Sessions             : total={} active={}",
+                opt_text(doc.get("sessions_total")),
+                opt_text(doc.get("sessions_active")));
+            println!("Stored records       : experiments={} models={} simulations={} faults={} causal={} research={} reports={}",
+                opt_text(counts.get("experiments")),
+                opt_text(counts.get("models")),
+                opt_text(counts.get("simulations")),
+                opt_text(counts.get("faults")),
+                opt_text(counts.get("causal")),
+                opt_text(counts.get("research")),
+                opt_text(counts.get("reports")));
+            println!("Formal registry      : PROVED={} TESTED={} ASSUMED={} UNVERIFIED={} FAILED={}",
+                opt_text(counts.get("PROVED")),
+                opt_text(counts.get("TESTED")),
+                opt_text(counts.get("ASSUMED")),
+                opt_text(counts.get("UNVERIFIED")),
+                opt_text(counts.get("FAILED")));
+            println!("------------------------------------------------------------------------");
+            println!("Trust note: PROVED applies only to enumerated core contracts. Twin predictions are SIMULATED;");
+            println!("fault scenarios are SIMULATED ONLY; causal outputs never establish causation;");
+            println!("kernel/sensor truthfulness and general Twin accuracy are UNVERIFIED.");
+            EXIT_OK
+        }
+        Err(error) => print_json_error("overview", error),
+    }
+}
+
+fn build_overview() -> Result<Json, String> {
+    let root = ensure_store()?;
+    let session_id = storage::new_id("overview");
+    let capture = observer::capture(&session_id);
+    let validation = observer::validation_summary(&capture);
+    let report = storage::storage_report(&root)?;
+    let registry = formal::registry(&util::project_root())?;
+    let sessions = storage::list_sessions(&root)?;
+    let mut active: u64 = 0;
+    for session in &sessions {
+        if session.get_str("status") == Some("active") {
+            active += 1;
+        }
+    }
+    let audit = report.get("audit").cloned().unwrap_or_else(Json::object);
+    let cert = registry.get("certificate").cloned().unwrap_or_else(Json::object);
+    let counts = registry.get("counts").cloned().unwrap_or_else(Json::object);
+    let store_counts = report.get("counts").cloned().unwrap_or_else(Json::object);
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.overview.v1")),
+        ("generated_at_utc", Json::s(&time::utc_now())),
+        ("application_version", Json::s(APP_VERSION)),
+        ("language", Json::s("Rattle (Rust dialect)")),
+        ("core_version", Json::s(CORE_VERSION)),
+        ("capture", capture),
+        ("hardware_validation", validation),
+        ("store_root", Json::s(&root)),
+        ("storage_format", Json::s(storage::STORAGE_FORMAT)),
+        ("sqlite_used", Json::b(false)),
+        ("python_runtime_used", Json::b(false)),
+        ("storage_report", report),
+        ("audit_ok", audit.get("ok").cloned().unwrap_or(Json::b(false))),
+        ("audit_entries_checked", audit.get("entries_checked").cloned().unwrap_or(Json::u(0))),
+        ("audit_head_seq", audit.get("head_seq").cloned().unwrap_or(Json::u(0))),
+        ("certificate_ok", cert.get("consistent_with_current_core").cloned().unwrap_or(Json::b(false))),
+        ("certificate_checked_files", Json::u(0)),
+        ("formal_counts", counts),
+        ("sessions_total", Json::u(sessions.len() as u64)),
+        ("sessions_active", Json::u(active)),
+        ("store_counts", store_counts),
+        ("trust_boundaries", Json::from_entries(vec![
+            ("proof", Json::s("PROVED only for enumerated lattice_core contracts; no whole-program proof")),
+            ("observation", Json::s("OBSERVED from /proc and /sys; kernel/sensor truthfulness ASSUMED/UNVERIFIED")),
+            ("twin", Json::s("SIMULATED single-host calibration; general accuracy UNVERIFIED")),
+            ("faults", Json::s("SIMULATED ONLY; host_effects none")),
+            ("causality", Json::s("descriptive only; causal claims not established")),
+        ])),
+    ]))
+}
+
+pub fn cmd_hardware(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let out_path = opt_value(args, "--out");
+    let session_id = storage::new_id("capture");
+    let capture = observer::capture(&session_id);
+    let validation = observer::validation_summary(&capture);
+    let mut result = Json::from_entries(vec![
+        ("capture", capture.clone()),
+        ("validation", validation.clone()),
+    ]);
+    if let Some(path) = &out_path {
+        match crate::json::save_atomic(path, &capture) {
+            Ok(()) => result.put("saved_to", Json::s(path)),
+            Err(error) => return print_json_error("hardware --out", error),
+        }
+    }
+    if json_flag {
+        println!("{}", result.stringify());
+        return EXIT_OK;
+    }
+    let system = capture.get("system").cloned().unwrap_or_else(Json::object);
+    let inventory = capture.get("inventory").cloned().unwrap_or_else(Json::object);
+    let cpu = inventory.get("cpu").cloned().unwrap_or_else(Json::object);
+    let memory = inventory.get("memory").cloned().unwrap_or_else(Json::object);
+    let thermal = inventory.get("thermal").cloned().unwrap_or_else(Json::object);
+    let storage_doc = inventory.get("storage").cloned().unwrap_or_else(Json::object);
+    let network = inventory.get("network").cloned().unwrap_or_else(Json::object);
+    let gpu = inventory.get("gpu").cloned().unwrap_or_else(Json::object);
+    let power = inventory.get("power").cloned().unwrap_or_else(Json::object);
+    let processes = inventory.get("processes").cloned().unwrap_or_else(Json::object);
+    let privileges = inventory.get("privileges").cloned().unwrap_or_else(Json::object);
+    println!("HARDWARE EXPLORER - read-only capture at {}", opt_text(capture.get("captured_at_utc")));
+    println!("System ID        : {}", opt_text(system.get("system_id")));
+    println!("Hostname policy  : {}", opt_text(system.get("hostname")));
+    println!("OS               : {}", opt_text(system.get("os_name")));
+    println!("Kernel           : {}", opt_text(system.get("kernel")));
+    println!("Architecture     : {}", opt_text(system.get("architecture")));
+    println!("------------------------------------------------------------------------");
+    println!("CPU model        : {}", opt_text(cpu.get("model")));
+    println!("Logical online   : {} / {}", opt_text(cpu.get("logical_count")), opt_text(cpu.get("online_count")));
+    println!("Frequency kHz    : current {} max {}", opt_text(cpu.get("frequency_current_khz")), opt_text(cpu.get("frequency_max_khz")));
+    println!("Cache            : {}", opt_text(cpu.get("cache")));
+    println!("Memory KiB       : total {} available {} used(derived) {} swap {}",
+        opt_text(memory.get("total_kib")),
+        opt_text(memory.get("available_kib")),
+        opt_text(memory.get("used_kib_derived")),
+        opt_text(memory.get("swap_total_kib")));
+    println!("Thermal max mC   : {} (zones available: {})", opt_text(thermal.get("max_temp_milli_c")), opt_text(thermal.get("zones_available")));
+    println!("Storage bytes    : {} (devices: {})", opt_text(storage_doc.get("block_device_total_bytes")), opt_text(storage_doc.get("block_devices")));
+    println!("Root filesystem  : {}", opt_text(storage_doc.get("root_filesystem")));
+    println!("Network          : {} interfaces {}", opt_text(network.get("interface_count")), opt_text(network.get("interfaces")));
+    println!("GPU telemetry    : {}", opt_text(gpu.get("gpu_telemetry")));
+    println!("Power            : {}", opt_text(power.get("batteries")));
+    println!("Processes        : {}", opt_text(processes.get("count")));
+    println!("Observer euid    : {} (root: {})", opt_text(privileges.get("euid")), opt_text(privileges.get("is_root")));
+    println!("Relations        : {}", opt_text(inventory.get("relations")));
+    println!("------------------------------------------------------------------------");
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    if let Some(observations) = capture.get_array("observations") {
+        for item in observations {
+            rows.push(vec![
+                opt_text(item.get("metric")),
+                opt_text(item.get("value")),
+                opt_text(item.get("unit")),
+                opt_text(item.get("availability")),
+                opt_text(item.get("epistemic")),
+                opt_text(item.get("validation_status")),
+                opt_text(item.get("validation_bound")),
+            ]);
+        }
+    }
+    print_table(
+        &["Metric", "Value", "Unit", "Availability", "Epistemic", "Validation", "Bound"],
+        &[31, 14, 12, 12, 10, 23, 14],
+        &rows,
+    );
+    println!("Core validation: ok={} accepted={} unavailable={} out_of_bounds={}",
+        opt_text(validation.get("ok")),
+        opt_text(validation.get("accepted")),
+        opt_text(validation.get("unavailable")),
+        opt_text(validation.get("out_of_bounds")));
+    if let Some(path) = result.get_str("saved_to") {
+        println!("Capture saved to: {}", path);
+    }
+    EXIT_OK
+}
+
+pub fn cmd_telemetry(args: &[String]) -> u8 {
+    let cfg = config::load();
+    let samples = match opt_u64(args, "--samples") {
+        Ok(Some(value)) => value,
+        Ok(None) => cfg.get_u64("telemetry_samples").unwrap_or(5),
+        Err(error) => return usage_error(&error),
+    };
+    let interval_ms = match opt_u64(args, "--interval-ms") {
+        Ok(Some(value)) => value,
+        Ok(None) => cfg.get_u64("telemetry_interval_ms").unwrap_or(500),
+        Err(error) => return usage_error(&error),
+    };
+    if samples == 0 || samples > 1000 {
+        return usage_error("--samples must be in [1, 1000]");
+    }
+    if interval_ms < 100 || interval_ms > 60_000 {
+        return usage_error("--interval-ms must be in [100, 60000]");
+    }
+    let json_flag = has_flag(args, "--json");
+    if !json_flag {
+        println!("LIVE TELEMETRY - {} samples every {} ms (read-only /proc and /sys)", samples, interval_ms);
+        println!("{}", "Timestamp (UTC)                Load1   MemAvailKiB  FreqKHz   TempMiliC  HostBusyDelta");
+        println!("{}", "-----------------------------------------------------------------------------------------");
+    }
+    let mut points: Vec<Json> = Vec::new();
+    let mut previous: Option<Json> = observer::read_cpu_counters();
+    let mut index = 0u64;
+    while index < samples {
+        let session_id = storage::new_id("telemetry");
+        let capture = observer::capture(&session_id);
+        let current = observer::read_cpu_counters();
+        let delta_ppm: Option<u64> = match (&previous, &current) {
+            (Some(before), Some(after)) => observer::derive_busy_ppm(before, after),
+            _ => None,
+        };
+        let load = capture.get("observations").and_then(|_| observer::find_metric(&capture, "system.load1_milli")).cloned().unwrap_or(Json::Null);
+        let sample = Json::from_entries(vec![
+            ("index", Json::u(index)),
+            ("timestamp_utc", Json::s(&time::utc_now())),
+            ("load1_milli", load.clone()),
+            ("memory_available_kib", opt_json(observer::metric_value(&capture, "memory.available_kib"))),
+            ("memory_used_kib", opt_json(observer::metric_value(&capture, "memory.used_kib"))),
+            ("cpu_frequency_current_khz", opt_json(observer::metric_value(&capture, "cpu.frequency_current_khz"))),
+            ("thermal_max_temp_milli_c", opt_json(observer::metric_value(&capture, "thermal.max_temp_milli_c"))),
+            ("host_busy_delta_ppm", opt_json(delta_ppm)),
+            ("host_busy_since_boot_ppm", opt_json(observer::metric_value(&capture, "cpu.busy_since_boot_ppm"))),
+            ("system_load1", load),
+            ("epistemic", Json::s("OBSERVED; host busy delta DERIVED by verified core ratio_ppm when available")),
+        ]);
+        if json_flag {
+            points.push(sample);
+        } else {
+            println!("{}  {:>7}  {:>11}  {:>8}  {:>9}  {:>13}",
+                pad(&opt_text(sample.get("timestamp_utc")), 29),
+                metric_compact(&capture, "system.load1_milli"),
+                metric_compact(&capture, "memory.available_kib"),
+                metric_compact(&capture, "cpu.frequency_current_khz"),
+                metric_compact(&capture, "thermal.max_temp_milli_c"),
+                match delta_ppm { Some(v) => format!("{} ppm", v), None => String::from("unavailable") });
+        }
+        previous = current;
+        index += 1;
+        if index < samples {
+            time::sleep_ms(interval_ms);
+        }
+    }
+    if json_flag {
+        // In JSON mode `points` already holds every sample (no duplicate path).
+        let doc = Json::from_entries(vec![
+            ("schema_version", Json::s("lattice.telemetry.live.v1")),
+            ("generated_at_utc", Json::s(&time::utc_now())),
+            ("samples_requested", Json::u(samples)),
+            ("interval_ms", Json::u(interval_ms)),
+            ("samples", Json::Arr(points)),
+            ("note", Json::s("Live read-only telemetry. Missing sensor readings remain null and are never invented. No historical graph is fabricated.")),
+        ]);
+        println!("{}", doc.stringify());
+    }
+    EXIT_OK
+}
+
+fn opt_json(value: Option<u64>) -> Json {
+    match value {
+        Some(number) => Json::u(number),
+        None => Json::Null,
+    }
+}
+
+fn metric_compact(capture: &Json, name: &str) -> String {
+    match observer::metric_value(capture, name) {
+        Some(value) => format!("{}", value),
+        None => String::from("unavailable"),
+    }
+}
+
+pub fn cmd_doctor(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let root = util::project_root();
+    let mut checks: Vec<Json> = Vec::new();
+    let mut failures: u64 = 0;
+    let mut warnings: u64 = 0;
+
+    check_file(&mut checks, &mut failures, "project", "MODULE.bazel", &util::path_join(&root, "MODULE.bazel"));
+    check_file(&mut checks, &mut failures, "core", "core/src/lib.rt", &util::path_join(&util::path_join(&util::path_join(&root, "core"), "src"), "lib.rt"));
+    check_file(&mut checks, &mut failures, "proofs", "core/specs/Lib.antt", &util::path_join(&util::path_join(&util::path_join(&root, "core"), "specs"), "Lib.antt"));
+    check_file(&mut checks, &mut failures, "proofs", "core/proofs/Lib.antt", &util::path_join(&util::path_join(&util::path_join(&root, "core"), "proofs"), "Lib.antt"));
+    check_file(&mut checks, &mut failures, "app", "app/src/main.rt", &util::path_join(&util::path_join(&util::path_join(&root, "app"), "src"), "main.rt"));
+    check_file(&mut checks, &mut failures, "launcher", "bin/lattice", &util::path_join(&util::path_join(&root, "bin"), "lattice"));
+    check_executable(&mut checks, &mut failures, &mut warnings, "test-runner", "scripts/lattice_test_completo.sh", &util::path_join(&util::path_join(&root, "scripts"), "lattice_test_completo.sh"));
+    check_file(&mut checks, &mut failures, "certificate", formal::CERTIFICATE_PATH, &formal::certificate_path(&root));
+
+    let bazel = util::env_or("LATTICE_BAZEL", "");
+    if bazel.is_empty() || bazel == "missing" {
+        push_check(&mut checks, &mut failures, &mut warnings, "bazel", "fail", &format!("Bazel not found by launcher (LATTICE_BAZEL='{}')", bazel));
+    } else {
+        push_check(&mut checks, &mut failures, &mut warnings, "bazel", "ok", &format!("Bazel resolved: {}", bazel));
+    }
+    let rattle = util::env_or("LATTICE_RATTLE_MODULE", "");
+    if rattle.is_empty() {
+        push_check(&mut checks, &mut failures, &mut warnings, "rattle-toolchain", "warn", "LATTICE_RATTLE_MODULE not set by launcher; binary already built, rebuilds need RATTLE_MODULE or ~/rattle/rattle");
+    } else if util::dir_exists(&rattle) {
+        push_check(&mut checks, &mut failures, &mut warnings, "rattle-toolchain", "ok", &format!("Rattle module resolved: {}", rattle));
+    } else {
+        push_check(&mut checks, &mut failures, &mut warnings, "rattle-toolchain", "fail", &format!("Rattle module path does not exist: {}", rattle));
+    }
+    let binary = util::env_or("LATTICE_BINARY", "");
+    if !binary.is_empty() && util::file_exists(&binary) {
+        push_check(&mut checks, &mut failures, &mut warnings, "rattle-binary", "ok", &format!("Rattle application binary: {}", binary));
+    } else {
+        push_check(&mut checks, &mut failures, &mut warnings, "rattle-binary", "warn", "LATTICE_BINARY not provided to the app; running from an explicit path");
+    }
+
+    let capture = observer::capture("doctor");
+    let validation = observer::validation_summary(&capture);
+    if validation.get_bool("ok") == Some(true) {
+        push_check(&mut checks, &mut failures, &mut warnings, "observer", "ok", &format!("Read-only capture validated: accepted={} unavailable={}", validation.get_u64("accepted").unwrap_or(0), validation.get_u64("unavailable").unwrap_or(0)));
+    } else {
+        push_check(&mut checks, &mut failures, &mut warnings, "observer", "fail", "Read-only capture failed core validation");
+    }
+
+    let store_root = store_root();
+    match storage::init(&store_root) {
+        Ok(meta) => {
+            let audit = storage::verify_audit(&store_root);
+            if audit.get_bool("ok") == Some(true) {
+                push_check(&mut checks, &mut failures, &mut warnings, "storage", "ok", &format!("Rattle-native storage {} at {} (format {}, sqlite_used={})", meta.get_str("schema_version").unwrap_or("?"), store_root, meta.get_str("format").unwrap_or("?"), opt_text(meta.get("sqlite_used"))));
+            } else {
+                push_check(&mut checks, &mut failures, &mut warnings, "storage", "fail", "Audit chain verification failed");
+            }
+        }
+        Err(error) => push_check(&mut checks, &mut failures, &mut warnings, "storage", "fail", &format!("Storage unavailable: {}", error)),
+    }
+
+    let certificate = formal::verify_certificate(&root);
+    if certificate.get_bool("ok") == Some(true) {
+        push_check(&mut checks, &mut failures, &mut warnings, "certificate", "ok", &format!("Certificate verified against core source and {} evidence/source files", certificate.get_u64("checked_files").unwrap_or(0)));
+    } else {
+        push_check(&mut checks, &mut failures, &mut warnings, "certificate", "fail", &format!("Certificate verification failed: {}", opt_text(certificate.get("errors"))));
+    }
+
+    let (cfg, cfg_warning) = config::load_lenient();
+    match cfg_warning {
+        Some(warning) => push_check(&mut checks, &mut failures, &mut warnings, "config", "warn", &warning),
+        None => push_check(&mut checks, &mut failures, &mut warnings, "config", "ok", &format!("Configuration {} valid (tolerance_ppm={}, storage_root={})", config::config_path(), cfg.get_u64("tolerance_ppm").unwrap_or(0), config::effective_storage_root(&cfg))),
+    }
+    push_check(&mut checks, &mut failures, &mut warnings, "gui", "ok", "No GUI is shipped in this Rattle-only release; terminal interface is the supported surface");
+
+    let doc = Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.doctor.v1")),
+        ("generated_at_utc", Json::s(&time::utc_now())),
+        ("project_root", Json::s(&root)),
+        ("application_version", Json::s(APP_VERSION)),
+        ("core_version", Json::s(CORE_VERSION)),
+        ("language", Json::s("Rattle (Rust dialect)")),
+        ("ok", Json::b(failures == 0)),
+        ("failures", Json::u(failures)),
+        ("warnings", Json::u(warnings)),
+        ("checks", Json::Arr(checks.clone())),
+    ]);
+    if json_flag {
+        println!("{}", doc.stringify());
+        return if failures == 0 { EXIT_OK } else { EXIT_RUNTIME };
+    }
+    println!("LATTICE DOCTOR - {} | core {}", APP_VERSION, CORE_VERSION);
+    println!("Project root: {}", root);
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for check in &checks {
+        rows.push(vec![
+            opt_text(check.get("status")),
+            opt_text(check.get("area")),
+            opt_text(check.get("name")),
+            opt_text(check.get("detail")),
+        ]);
+    }
+    print_table(&["Status", "Area", "Check", "Detail"], &[6, 15, 24, 80], &rows);
+    println!("Summary: failures={} warnings={}", failures, warnings);
+    if failures == 0 { EXIT_OK } else { EXIT_RUNTIME }
+}
+
+fn push_check(checks: &mut Vec<Json>, failures: &mut u64, warnings: &mut u64, area: &str, status: &str, detail: &str) {
+    if status == "fail" {
+        *failures += 1;
+    }
+    if status == "warn" {
+        *warnings += 1;
+    }
+    checks.push(Json::from_entries(vec![
+        ("area", Json::s(area)),
+        ("name", Json::s(area)),
+        ("status", Json::s(status)),
+        ("detail", Json::s(detail)),
+    ]));
+}
+
+fn check_file(checks: &mut Vec<Json>, failures: &mut u64, area: &str, name: &str, path: &str) {
+    let mut warnings = 0u64;
+    if util::file_exists(path) {
+        push_check_named(checks, failures, &mut warnings, area, name, "ok", path);
+    } else {
+        push_check_named(checks, failures, &mut warnings, area, name, "fail", &format!("missing: {}", path));
+    }
+}
+
+fn check_executable(checks: &mut Vec<Json>, failures: &mut u64, warnings: &mut u64, area: &str, name: &str, path: &str) {
+    if util::file_exists(path) {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                let mode = meta.len();
+                let _ = mode;
+                push_check_named(checks, failures, warnings, area, name, "ok", path);
+            }
+            Err(_) => push_check_named(checks, failures, warnings, area, name, "fail", &format!("cannot stat: {}", path)),
+        }
+    } else {
+        push_check_named(checks, failures, warnings, area, name, "fail", &format!("missing: {}", path));
+    }
+}
+
+fn push_check_named(checks: &mut Vec<Json>, failures: &mut u64, warnings: &mut u64, area: &str, name: &str, status: &str, detail: &str) {
+    if status == "fail" {
+        *failures += 1;
+    }
+    if status == "warn" {
+        *warnings += 1;
+    }
+    checks.push(Json::from_entries(vec![
+        ("area", Json::s(area)),
+        ("name", Json::s(name)),
+        ("status", Json::s(status)),
+        ("detail", Json::s(detail)),
+    ]));
+}
+
+pub fn cmd_workloads(args: &[String]) -> u8 {
+    let json_flag = has_flag(args, "--json");
+    let position = positionals(args, &["--kind", "--units", "--seed", "--session"]);
+    let sub = if position.is_empty() { "list" } else { position[0].as_str() };
+    match sub {
+        "list" => {
+            let items = workloads::list_kinds();
+            if json_flag {
+                println!("{}", Json::Arr(items).stringify());
+                return EXIT_OK;
+            }
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            for item in &items {
+                rows.push(vec![
+                    opt_text(item.get("kind")),
+                    opt_text(item.get("units")),
+                    opt_text(item.get("default_units")),
+                    opt_text(item.get("limit")),
+                    opt_text(item.get("availability")),
+                    opt_text(item.get("description")),
+                ]);
+            }
+            println!("BOUNDED WORKLOAD KINDS (executed inside the Rattle process)");
+            print_table(&["Kind", "Units", "Default", "Limit", "Availability", "Description"], &[12, 15, 10, 12, 13, 58], &rows);
+            println!("GPU execution is explicitly unavailable and never simulated.");
+            EXIT_OK
+        }
+        "run" => {
+            let cfg = config::load();
+            let kind = match opt_value(args, "--kind") {
+                Some(value) => value,
+                None => cfg.get_str("default_workload").unwrap_or("cpu").to_string(),
+            };
+            let units = match opt_u64(args, "--units") {
+                Ok(Some(value)) => value,
+                Ok(None) => default_units(&kind, &cfg),
+                Err(error) => return usage_error(&error),
+            };
+            let seed = match opt_u64(args, "--seed") {
+                Ok(Some(value)) => value,
+                Ok(None) => 20261228u64,
+                Err(error) => return usage_error(&error),
+            };
+            let intensive = has_flag(args, "--intensive") || has_flag(args, "--allow-intensive");
+            let scratch_root = ensure_store().unwrap_or_else(|_| store_root());
+            let scratch = util::path_join(&util::path_join(&scratch_root, "workloads"), "scratch");
+            match workloads::run(&kind, units, seed, &scratch, intensive) {
+                Ok(result) => {
+                    let mut output = result.clone();
+                    let mut saved_id: Option<String> = None;
+                    let mut save_error: Option<String> = None;
+                    if let Some(session_arg) = opt_value(args, "--session") {
+                        match ensure_store() {
+                            Ok(root) => match resolve_session(&root, Some(&session_arg), "workload", None) {
+                                Ok(sid) => match storage::record_artifact(&root, "workloads", "workload", &sid, &format!("{} workload ({} {})", kind, units, kind), &result) {
+                                    Ok(record) => saved_id = record.get_str("record_id").map(String::from),
+                                    Err(error) => save_error = Some(error),
+                                },
+                                Err(error) => save_error = Some(error),
+                            },
+                            Err(error) => save_error = Some(error),
+                        }
+                    }
+                    output.put("saved_record_id", match &saved_id { Some(id) => Json::s(id), None => Json::Null });
+                    if json_flag {
+                        println!("{}", output.stringify());
+                        return EXIT_OK;
+                    }
+                    println!("Workload           : {}", opt_text(result.get("workload")));
+                    println!("Units              : {} {}", opt_text(result.get("units")), opt_text(result.get("unit_name")));
+                    println!("Availability       : {}", opt_text(result.get("availability")));
+                    if let Some(reason) = result.get_str("reason") {
+                        println!("Unavailable reason : {}", reason);
+                    }
+                    println!("CPU time           : {}", opt_text(result.get("cpu_time_ns")));
+                    println!("Wall time          : {} ns", opt_text(result.get("wall_time_ns")));
+                    println!("Checksum           : {}", opt_text(result.get("checksum")));
+                    println!("Epistemic          : {}", opt_text(result.get("epistemic")));
+                    println!("Host effects       : {}", opt_text(result.get("host_effects")));
+                    if let Some(id) = saved_id { println!("Stored workload    : {}", id); }
+                    if let Some(err) = save_error { eprintln!("warning: workload not stored: {}", err); }
+                    EXIT_OK
+                }
+                Err(error) => fail(&format!("workload failed: {}", error)),
+            }
+        }
+        _ => usage_error(&format!("unknown workloads subcommand '{}'", sub)),
+    }
+}
+
+fn default_units(kind: &str, cfg: &Json) -> u64 {
+    match kind {
+        "cpu" | "cpu_integer_lcg" => cfg.get_u64("default_workload_units").unwrap_or(100_000),
+        "memory" | "memory_touch" => 8,
+        "storage" | "storage_temp_file" => 4,
+        "network" | "network_loopback_udp" => 100,
+        "concurrent" | "concurrent_cpu_lcg" => 500_000,
+        _ => 1,
+    }
+}

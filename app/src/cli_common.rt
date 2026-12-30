@@ -1,0 +1,241 @@
+#![dialect(Rust)]
+
+//! Shared CLI helpers: argument parsing, formatted tables, storage access and
+//! session resolution used by every subsystem command.
+
+use crate::config;
+use crate::integrity;
+use crate::json::{self, Json};
+use crate::storage;
+use crate::util;
+
+pub const APP_NAME: &str = "LATTICE";
+pub const APP_VERSION: &str = "0.3.0-rattle";
+pub const CORE_VERSION: &str = "lattice_core/1.0.0";
+pub const EXIT_OK: u8 = 0;
+pub const EXIT_RUNTIME: u8 = 1;
+pub const EXIT_USAGE: u8 = 2;
+
+pub fn fail(message: &str) -> u8 {
+    eprintln!("error: {}", message);
+    EXIT_RUNTIME
+}
+
+pub fn usage_error(message: &str) -> u8 {
+    eprintln!("error: {}", message);
+    eprintln!("Run 'lattice --help' for usage.");
+    EXIT_USAGE
+}
+
+pub fn has_flag(args: &[String], flag: &str) -> bool {
+    for item in args {
+        if item == flag {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn opt_value(args: &[String], name: &str) -> Option<String> {
+    let prefix = format!("{}=", name);
+    let mut index = 0usize;
+    while index < args.len() {
+        let item = &args[index];
+        if item == name {
+            if index + 1 < args.len() {
+                return Some(args[index + 1].clone());
+            }
+            return None;
+        }
+        if item.starts_with(&prefix) {
+            let start = name.len() + 1;
+            return Some(String::from(&item[start..]));
+        }
+        index += 1;
+    }
+    None
+}
+
+pub fn opt_u64(args: &[String], name: &str) -> Result<Option<u64>, String> {
+    match opt_value(args, name) {
+        None => Ok(None),
+        Some(text) => match util::parse_u64(&text) {
+            Some(value) => Ok(Some(value)),
+            None => Err(format!("{} requires a non-negative integer, got '{}'", name, text)),
+        },
+    }
+}
+
+/// Positional arguments excluding flags and the values of declared value flags.
+pub fn positionals(args: &[String], value_flags: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    while index < args.len() {
+        let item = &args[index];
+        if item.starts_with("--") {
+            let has_inline = item.contains('=');
+            if !has_inline {
+                let mut consumes = false;
+                for flag in value_flags {
+                    if item == flag {
+                        consumes = true;
+                    }
+                }
+                if consumes {
+                    index += 1;
+                }
+            }
+        } else if !item.starts_with('-') {
+            out.push(item.clone());
+        }
+        index += 1;
+    }
+    out
+}
+
+pub fn truncate(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in text.chars() {
+        if count >= max_chars {
+            out.push('~');
+            break;
+        }
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+        count += 1;
+    }
+    out
+}
+
+pub fn pad(text: &str, width: usize) -> String {
+    let clipped = truncate(text, width);
+    format!("{:<width$}", clipped, width = width)
+}
+
+pub fn print_table(headers: &[&str], widths: &[usize], rows: &[Vec<String>]) {
+    let mut header_line = String::new();
+    let mut separator = String::new();
+    for index in 0..headers.len() {
+        if index > 0 {
+            header_line.push_str("  ");
+            separator.push_str("  ");
+        }
+        let width = widths[index];
+        header_line.push_str(&pad(headers[index], width));
+        separator.push_str(&"-".repeat(width));
+    }
+    println!("{}", header_line);
+    println!("{}", separator);
+    for row in rows {
+        let mut line = String::new();
+        for index in 0..headers.len() {
+            if index > 0 {
+                line.push_str("  ");
+            }
+            let cell = if index < row.len() { row[index].as_str() } else { "" };
+            line.push_str(&pad(cell, widths[index]));
+        }
+        println!("{}", line);
+    }
+}
+
+pub fn opt_text(value: Option<&Json>) -> String {
+    match value {
+        None => String::from("-"),
+        Some(Json::Null) => String::from("-"),
+        Some(Json::Str(text)) => text.clone(),
+        Some(Json::Num(text)) => text.clone(),
+        Some(Json::Bool(flag)) => String::from(if *flag { "true" } else { "false" }),
+        Some(other) => truncate(&other.canonical(), 60),
+    }
+}
+
+pub fn json_or_text(doc: &Json, json_flag: bool) {
+    if json_flag {
+        println!("{}", doc.stringify());
+    }
+}
+
+pub fn store_root() -> String {
+    let cfg = config::load();
+    config::effective_storage_root(&cfg)
+}
+
+pub fn ensure_store() -> Result<String, String> {
+    let root = store_root();
+    storage::init(&root)?;
+    Ok(root)
+}
+
+pub fn unwrap_record(doc: &Json) -> Json {
+    if doc.get_str("schema_version") == Some("lattice.stored_record.v4") {
+        if let Some(inner) = doc.get("document") {
+            return inner.clone();
+        }
+    }
+    doc.clone()
+}
+
+/// Return (record_id, wrapper_json) for the most recent record in a collection.
+pub fn latest_record(root: &str, collection: &str) -> Result<Option<(String, Json)>, String> {
+    let ids = storage::list_ids(root, collection)?;
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let id = ids[ids.len() - 1].clone();
+    let wrapper = storage::load_record(root, collection, &id)?;
+    Ok(Some((id, wrapper)))
+}
+
+/// Load a stored record by id, or a JSON document from a file path.
+pub fn load_record_or_file(spec: &str, collection: &str, root: &str) -> Result<(String, Json), String> {
+    if util::file_exists(spec) {
+        let doc = json::load(spec)?;
+        let inner = unwrap_record(&doc);
+        return Ok((String::from(spec), inner));
+    }
+    let wrapper = storage::load_record(root, collection, spec)?;
+    let inner = unwrap_record(&wrapper);
+    Ok((String::from(spec), inner))
+}
+
+/// Validate an explicit session or create a new session labelled for the workflow.
+pub fn resolve_session(root: &str, explicit: Option<&str>, label: &str, host_system_id: Option<&str>) -> Result<String, String> {
+    if let Some(id) = explicit {
+        let session = storage::get_session(root, id)?;
+        if session.get_str("status") != Some("active") {
+            return Err(format!("session {} is not active", id));
+        }
+        return Ok(String::from(id));
+    }
+    let created = storage::create_session(
+        root,
+        label,
+        host_system_id,
+        Json::from_entries(vec![
+            ("created_by", Json::s("lattice terminal application")),
+            ("auto_created", Json::b(true)),
+        ]),
+    )?;
+    match created.get_str("session_id") {
+        Some(id) => Ok(String::from(id)),
+        None => Err(String::from("storage did not return a session id")),
+    }
+}
+
+pub fn hash_prefix(doc: &Json) -> String {
+    let digest = integrity::hash_document_hex(doc);
+    if digest.len() >= 12 {
+        format!("{}...", &digest[0..12])
+    } else {
+        digest
+    }
+}
+
+pub fn print_json_error(context: &str, error: String) -> u8 {
+    fail(&format!("{}: {}", context, error))
+}

@@ -1,0 +1,305 @@
+// LATTICE Core — verified domain functions for hardware observations.
+//
+// This crate contains pure, deterministic transformations of integer domain
+// values. It performs no I/O and makes no claims about the truth of an
+// observation supplied by an adapter. Contracts and AnTT proofs cover the
+// properties stated in this file; parsing, OS access and report generation are
+// outside this crate's proof perimeter.
+
+#![targets("x86_64-linux")]
+
+/// Kinds of scalar observations accepted by the LATTICE Foundation domain.
+#[derive(Clone, Copy, Debug, Drop, PartialEq)]
+pub enum MetricKind {
+    CpuLogical,
+    CpuOnline,
+    CpuCurrentKHz,
+    CpuMaxKHz,
+    TempMilliC,
+    MemTotalKiB,
+    MemAvailableKiB,
+    MemUsedKiB,
+    CpuBusyPpm,
+    Load1Milli,
+    UptimeSeconds,
+}
+
+/// Canonical unit code attached to each metric.
+#[derive(Clone, Copy, Debug, Drop, PartialEq)]
+pub enum Unit {
+    Count,
+    KHz,
+    MilliCelsius,
+    KiB,
+    Ppm,
+    MilliLoad,
+    Seconds,
+}
+
+impl MetricKind {
+    /// Decode a version-1 numeric metric code.
+    #[total]
+    pub fn from_code(code: u8) -> Option<MetricKind>
+        ensures { result ≡ specs.kind_from_code code }
+    {
+        match code {
+            0 => Some(MetricKind::CpuLogical),
+            1 => Some(MetricKind::CpuOnline),
+            2 => Some(MetricKind::CpuCurrentKHz),
+            3 => Some(MetricKind::CpuMaxKHz),
+            4 => Some(MetricKind::TempMilliC),
+            5 => Some(MetricKind::MemTotalKiB),
+            6 => Some(MetricKind::MemAvailableKiB),
+            7 => Some(MetricKind::MemUsedKiB),
+            8 => Some(MetricKind::CpuBusyPpm),
+            9 => Some(MetricKind::Load1Milli),
+            10 => Some(MetricKind::UptimeSeconds),
+            _ => None,
+        }
+    }
+
+    /// Stable numeric code for a metric kind.
+    #[total]
+    pub fn code(self) -> u8
+        ensures { result ≡ specs.code_of_kind self }
+    {
+        match self {
+            MetricKind::CpuLogical => 0,
+            MetricKind::CpuOnline => 1,
+            MetricKind::CpuCurrentKHz => 2,
+            MetricKind::CpuMaxKHz => 3,
+            MetricKind::TempMilliC => 4,
+            MetricKind::MemTotalKiB => 5,
+            MetricKind::MemAvailableKiB => 6,
+            MetricKind::MemUsedKiB => 7,
+            MetricKind::CpuBusyPpm => 8,
+            MetricKind::Load1Milli => 9,
+            MetricKind::UptimeSeconds => 10,
+        }
+    }
+
+    /// Canonical unit of a metric kind.
+    #[total]
+    pub fn unit(self) -> Unit
+        ensures { result ≡ specs.unit_for self }
+    {
+        match self {
+            MetricKind::CpuLogical => Unit::Count,
+            MetricKind::CpuOnline => Unit::Count,
+            MetricKind::CpuCurrentKHz => Unit::KHz,
+            MetricKind::CpuMaxKHz => Unit::KHz,
+            MetricKind::TempMilliC => Unit::MilliCelsius,
+            MetricKind::MemTotalKiB => Unit::KiB,
+            MetricKind::MemAvailableKiB => Unit::KiB,
+            MetricKind::MemUsedKiB => Unit::KiB,
+            MetricKind::CpuBusyPpm => Unit::Ppm,
+            MetricKind::Load1Milli => Unit::MilliLoad,
+            MetricKind::UptimeSeconds => Unit::Seconds,
+        }
+    }
+
+    /// Input-plausibility upper bound in the metric's canonical unit.
+    ///
+    /// These bounds are validation limits chosen by LATTICE, not physical
+    /// measurements or guarantees that an in-range value is authentic.
+    #[total]
+    pub fn max_plausible(self) -> u64
+        ensures { result ≡ specs.max_plausible self }
+    {
+        match self {
+            MetricKind::CpuLogical => 4096,
+            MetricKind::CpuOnline => 4096,
+            MetricKind::CpuCurrentKHz => 10_000_000,
+            MetricKind::CpuMaxKHz => 10_000_000,
+            MetricKind::TempMilliC => 200_000,
+            MetricKind::MemTotalKiB => 1_099_511_627_776,
+            MetricKind::MemAvailableKiB => 1_099_511_627_776,
+            MetricKind::MemUsedKiB => 1_099_511_627_776,
+            MetricKind::CpuBusyPpm => 1_000_000,
+            MetricKind::Load1Milli => 10_000_000_000,
+            MetricKind::UptimeSeconds => 10_000_000_000,
+        }
+    }
+
+    /// Check a raw unsigned value against the declared plausibility bound.
+    #[total]
+    pub fn validate(self, value: u64) -> bool
+        ensures { result ≡ specs.within_plausible self value }
+    {
+        value <= self.max_plausible()
+    }
+}
+
+impl Unit {
+    /// Stable numeric code for a unit.
+    #[total]
+    pub fn code(self) -> u8
+        ensures { result ≡ specs.unit_code self }
+    {
+        match self {
+            Unit::Count => 0,
+            Unit::KHz => 1,
+            Unit::MilliCelsius => 2,
+            Unit::KiB => 3,
+            Unit::Ppm => 4,
+            Unit::MilliLoad => 5,
+            Unit::Seconds => 6,
+        }
+    }
+}
+
+/// Memory in use as the difference between kernel-reported total and
+/// available memory, both in KiB.
+#[total]
+pub fn memory_used_kib(total_kib: u64, available_kib: u64) -> u64
+    requires { available_kib ≤ total_kib }
+    ensures { result ≡ total_kib - available_kib }
+    ensures { result + available_kib ≡ total_kib }
+    ensures { result ≤ total_kib }
+{
+    total_kib - available_kib
+}
+
+/// Ratio `part / total` in parts per million, truncated to an integer.
+#[total]
+pub fn ratio_ppm(part: u64, total: u64) -> u32
+    requires { total > 0 }
+    requires { part ≤ total }
+    requires { total ≤ 1_000_000_000_000 }
+    ensures { result ≡ (part * 1_000_000) / total }
+    ensures { result ≤ 1_000_000 }
+{
+    let scaled = part * 1_000_000;
+    (scaled / total) as u32
+}
+
+/// Linear work-to-time digital-twin primitive.
+///
+/// `work_units` is an abstract amount of work and `cost_ps_per_unit` is the
+/// calibrated cost of one unit in picoseconds. The result is truncated to
+/// whole nanoseconds. The bounds keep the intermediate product inside `u64`.
+#[total]
+pub fn predict_runtime_ns(work_units: u64, cost_ps_per_unit: u64) -> u64
+    requires { work_units ≤ 1_000_000_000 }
+    requires { cost_ps_per_unit ≤ 1_000_000_000 }
+    ensures { result ≡ (work_units * cost_ps_per_unit) / 1000 }
+    ensures { result ≤ 1_000_000_000_000_000 }
+{
+    (work_units * cost_ps_per_unit) / 1000
+}
+
+/// Absolute difference between two unsigned values, as a total function.
+#[total]
+pub fn abs_diff_u64(a: u64, b: u64) -> u64
+    ensures { result ≡ specs.abs_diff a b }
+{
+    if a >= b { a - b } else { b - a }
+}
+
+/// Relative error `|observed - predicted| / observed` in integer ppm.
+///
+/// Both inputs are bounded so the intermediate `diff * 1_000_000` product
+/// fits in `u64`; `observed` must be positive.
+#[total]
+pub fn relative_error_ppm(observed: u64, predicted: u64) -> u64
+    requires { observed > 0 }
+    requires { observed ≤ 1_000_000_000_000 }
+    requires { predicted ≤ 1_000_000_000_000 }
+    ensures { result ≡ specs.relative_error_ppm observed predicted }
+    ensures { result ≤ 1_000_000_000_000_000_000 }
+{
+    let diff = abs_diff_u64(observed, predicted);
+    (diff * 1_000_000) / observed
+}
+
+/// Tolerance decision using exact integer comparison in ppm.
+///
+/// Returns true iff `|observed - predicted| * 1_000_000 <= tolerance_ppm * observed`.
+#[total]
+pub fn within_tolerance_ppm(observed: u64, predicted: u64, tolerance_ppm: u64) -> bool
+    requires { observed > 0 }
+    requires { observed ≤ 1_000_000_000_000 }
+    requires { predicted ≤ 1_000_000_000_000 }
+    requires { tolerance_ppm ≤ 1_000_000 }
+    ensures { result ≡ specs.within_tolerance_ppm observed predicted tolerance_ppm }
+{
+    let diff = abs_diff_u64(observed, predicted);
+    diff * 1_000_000 <= tolerance_ppm * observed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_round_trip_for_reference_kinds() {
+        assert_eq!(MetricKind::from_code(0), Some(MetricKind::CpuLogical));
+        assert_eq!(MetricKind::from_code(4), Some(MetricKind::TempMilliC));
+        assert_eq!(MetricKind::from_code(10), Some(MetricKind::UptimeSeconds));
+        assert_eq!(MetricKind::from_code(11), None);
+        assert_eq!(MetricKind::CpuLogical.code(), 0);
+        assert_eq!(MetricKind::MemTotalKiB.code(), 5);
+        assert_eq!(MetricKind::UptimeSeconds.code(), 10);
+    }
+
+    #[test]
+    fn units_are_assigned() {
+        assert_eq!(MetricKind::MemTotalKiB.unit(), Unit::KiB);
+        assert_eq!(MetricKind::CpuCurrentKHz.unit(), Unit::KHz);
+        assert_eq!(MetricKind::CpuBusyPpm.unit(), Unit::Ppm);
+        assert_eq!(Unit::KiB.code(), 3);
+    }
+
+    #[test]
+    fn validation_accepts_bound_and_rejects_above() {
+        assert!(MetricKind::CpuBusyPpm.validate(1_000_000));
+        assert!(!MetricKind::CpuBusyPpm.validate(1_000_001));
+        assert!(MetricKind::CpuLogical.validate(0));
+    }
+
+    #[test]
+    fn memory_used_subtracts_available_from_total() {
+        assert_eq!(memory_used_kib(16_000, 4_000), 12_000);
+        assert_eq!(memory_used_kib(777, 777), 0);
+    }
+
+    #[test]
+    fn ratio_ppm_truncates_and_stays_bounded() {
+        assert_eq!(ratio_ppm(1, 4), 250_000);
+        assert_eq!(ratio_ppm(1, 3), 333_333);
+        assert_eq!(ratio_ppm(0, 10), 0);
+        assert_eq!(ratio_ppm(10, 10), 1_000_000);
+    }
+
+    #[test]
+    fn runtime_prediction_is_linear_with_truncation() {
+        assert_eq!(predict_runtime_ns(1_000_000, 125_000), 125_000_000);
+        assert_eq!(predict_runtime_ns(0, 125_000), 0);
+        assert_eq!(predict_runtime_ns(3, 333), 0);
+        assert_eq!(predict_runtime_ns(4, 333), 1);
+    }
+
+    #[test]
+    fn absolute_difference_is_symmetric() {
+        assert_eq!(abs_diff_u64(10, 4), 6);
+        assert_eq!(abs_diff_u64(4, 10), 6);
+        assert_eq!(abs_diff_u64(7, 7), 0);
+    }
+
+    #[test]
+    fn relative_error_matches_truncated_ppm() {
+        assert_eq!(relative_error_ppm(210_000_000, 200_000_000), 47_619);
+        assert_eq!(relative_error_ppm(2_000_000, 2_000_000), 0);
+        assert_eq!(relative_error_ppm(1, 3), 2_000_000);
+        assert_eq!(relative_error_ppm(1, 1_000), 999_000_000);
+    }
+
+    #[test]
+    fn tolerance_decision_is_inclusive_at_the_boundary() {
+        assert!(within_tolerance_ppm(201, 200, 5_000));
+        assert!(!within_tolerance_ppm(202, 200, 5_000));
+        assert!(within_tolerance_ppm(100, 0, 1_000_000));
+        assert!(within_tolerance_ppm(1, 1, 0));
+        assert!(!within_tolerance_ppm(1, 2, 0));
+    }
+}

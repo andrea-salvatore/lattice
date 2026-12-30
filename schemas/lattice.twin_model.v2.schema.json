@@ -1,0 +1,257 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LATTICE Digital Twin Multi-Domain Model v2",
+  "description": "Multi-domain model with observed/estimated/assumed separation, unavailable domains when not calibrated, what-if scenarios and validation with explicit tolerance. General physical validity remains UNVERIFIED.",
+  "$defs": {
+    "hash_ref": {
+      "type": "object",
+      "required": [
+        "algorithm",
+        "domain",
+        "canonicalization",
+        "bytes",
+        "sha256"
+      ],
+      "properties": {
+        "algorithm": {
+          "const": "sha256"
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "canonicalization": {
+          "type": "string",
+          "minLength": 1
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+    },
+    "domain": {
+      "type": "object",
+      "required": [
+        "availability",
+        "epistemic_class",
+        "model",
+        "parameters",
+        "reason",
+        "assumptions",
+        "limitations"
+      ],
+      "properties": {
+        "availability": {
+          "enum": [
+            "calibrated",
+            "observed",
+            "estimated",
+            "assumed",
+            "unavailable"
+          ]
+        },
+        "epistemic_class": {
+          "enum": [
+            "SIMULATED",
+            "OBSERVED",
+            "DERIVED",
+            "ASSUMED",
+            "UNKNOWN"
+          ]
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parameters": {
+          "type": "object"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "model_id",
+        "model_version",
+        "created_at_utc",
+        "epistemic_class",
+        "description",
+        "host_context",
+        "domains",
+        "assumptions",
+        "limitations",
+        "model_definition_hash"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "lattice.twin_model.v2"
+        },
+        "model_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "model_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "created_at_utc": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "epistemic_class": {
+          "const": "SIMULATED"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "host_context": {
+          "type": "object"
+        },
+        "domains": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/domain"
+          }
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "model_definition_hash": {
+          "$ref": "#/$defs/hash_ref"
+        }
+      }
+    },
+    "simulation": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "model_id",
+        "model_version",
+        "scenario",
+        "result",
+        "epistemic_class",
+        "note"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "lattice.twin_simulation.v2"
+        },
+        "simulation_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_at_utc": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "model_id": {
+          "type": "string"
+        },
+        "model_version": {
+          "type": "string"
+        },
+        "model_definition_hash": {
+          "$ref": "#/$defs/hash_ref"
+        },
+        "scenario": {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string"
+            }
+          }
+        },
+        "result": {
+          "type": "object"
+        },
+        "epistemic_class": {
+          "const": "SIMULATED"
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "type": "object",
+  "required": [
+    "schema_version"
+  ],
+  "properties": {
+    "schema_version": {
+      "enum": [
+        "lattice.twin_model.v2",
+        "lattice.twin_simulation.v2"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": "lattice.twin_model.v2"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/model"
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": "lattice.twin_simulation.v2"
+          }
+        }
+      },
+      "then": {
+        "$ref": "#/$defs/simulation"
+      }
+    }
+  ]
+}

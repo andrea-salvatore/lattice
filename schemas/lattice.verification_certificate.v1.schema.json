@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LATTICE Verification Certificate v1",
+  "description": "Rattle-only verification certificate: component verification status, excluded scope, sanitized environment, core contract counts checked against core/src/lib.rt, core proof-build exit code, hashed evidence files and hashed source files. Additional explanatory fields are allowed. A certificate is a hashed evidence snapshot, not a signature. Certificate verification reports two distinct SHA-256 values: the canonical-document SHA-256 of the parsed certificate JSON (certificate_hash_sha256, kind canonical-document-sha256) and the raw-file SHA-256 of the certificate bytes (certificate_file_sha256); neither value establishes authenticity.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "generated_at_utc",
+    "project",
+    "scope_summary",
+    "components",
+    "excluded_scope",
+    "core_contract_function_count",
+    "core_ensures_clause_count",
+    "core_build_exit_code",
+    "evidence_files",
+    "source_files"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "lattice.verification_certificate.v1"
+    },
+    "generated_at_utc": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+    },
+    "project": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope_summary": {
+      "type": "string",
+      "minLength": 1
+    },
+    "environment": {
+      "type": "object",
+      "description": "Sanitized environment facts; no usernames, personal paths, hostnames, MAC addresses, UUIDs or serial numbers.",
+      "additionalProperties": true
+    },
+    "core_contract_function_count": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "core_ensures_clause_count": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "core_requires_clause_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "core_build_exit_code": {
+      "type": "integer",
+      "const": 0
+    },
+    "components": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "status",
+          "scope"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "enum": [
+              "PROVED",
+              "TESTED",
+              "ASSUMED",
+              "UNVERIFIED",
+              "FAILED"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "excluded_scope": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "evidence_files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "path",
+          "bytes",
+          "sha256"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "source_files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "path",
+          "bytes",
+          "sha256"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}

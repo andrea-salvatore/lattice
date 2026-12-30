@@ -1,0 +1,45 @@
+#![dialect(Rust)]
+
+//! LATTICE Rattle-only terminal application library.
+//!
+//! All application services, algorithms, I/O, terminal UI and integrity logic
+//! live in this crate and the verified `lattice_core` crate. Application code
+//! is checked by Rattle's safety verdict and tests; only the enumerated pure
+//! contracts of `lattice_core` are PROVED by the Rattle/AnTT proof checker.
+
+pub mod causal;
+pub mod tui;
+pub mod security;
+pub mod config;
+pub mod cli_twin;
+pub mod cli_observe;
+pub mod cli_common;
+pub mod cli_assurance;
+pub mod cli;
+pub mod demo;
+pub mod report;
+pub mod experiments;
+pub mod faults;
+pub mod formal;
+pub mod integrity;
+pub mod observer;
+pub mod json;
+pub mod sha256;
+pub mod storage;
+pub mod time;
+pub mod twin;
+pub mod util;
+pub mod workloads;
+
+#[cfg(test)]
+mod core_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn verified_core_arithmetic_is_reachable_from_the_application() {
+        let error = lattice_core::relative_error_ppm(210_000_000, 200_000_000);
+        assert_eq!(error, 47_619);
+        assert_eq!(lattice_core::relative_error_ppm(4, 4), 0);
+        assert!(lattice_core::within_tolerance_ppm(210_000_000, 200_000_000, 200_000));
+    }
+}

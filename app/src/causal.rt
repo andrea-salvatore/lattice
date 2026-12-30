@@ -1,0 +1,436 @@
+#![dialect(Rust)]
+
+//! Descriptive causal-analysis support. This module computes timelines,
+//! exact-timestamp correlations, robust median/MAD anomalies, summary
+//! statistics and SPECULATIVE hypotheses. It never claims causation:
+//! correlation is not causation and anomalies do not identify a cause.
+
+use crate::integrity;
+use crate::json::Json;
+use crate::time;
+
+pub const ANALYSIS_SCHEMA: &str = "lattice.causal_analysis.v1";
+pub const TIMELINE_SCHEMA: &str = "lattice.causal_timeline.v1";
+pub const HYPOTHESIS_SCHEMA: &str = "lattice.causal_hypothesis.v1";
+const MAX_POINTS: usize = 10_000;
+const MAX_TIMELINE: usize = 10_000;
+const MAX_ANOMALIES: usize = 256;
+const MIN_THRESHOLD_MILLI: u64 = 500;
+const MAX_THRESHOLD_MILLI: u64 = 100_000;
+
+fn opt_u(value: Option<u64>) -> Json {
+    match value {
+        Some(number) => Json::u(number),
+        None => Json::Null,
+    }
+}
+
+fn parse_points(points: &Json) -> Result<Vec<(String, u64)>, String> {
+    let Some(items) = points.as_array() else {
+        return Err(String::from("points must be a JSON array"));
+    };
+    if items.len() > MAX_POINTS {
+        return Err(format!("points array exceeds limit of {}", MAX_POINTS));
+    }
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(ts) = item.get_str("timestamp_utc") else {
+            return Err(format!("points[{}] is missing timestamp_utc", index));
+        };
+        let Some(value) = item.get_u64("value") else {
+            return Err(format!("points[{}] has no non-negative integer value", index));
+        };
+        out.push((String::from(ts), value));
+    }
+    Ok(out)
+}
+
+fn median_sorted(sorted: &[u64]) -> Option<u64> {
+    let n = sorted.len();
+    if n == 0 {
+        return None;
+    }
+    // Upper median for even counts keeps exact-integer MAD stable for small samples.
+    Some(sorted[n / 2])
+}
+
+fn median_of(values: &[u64]) -> Option<u64> {
+    let mut sorted: Vec<u64> = Vec::new();
+    for value in values {
+        sorted.push(*value);
+    }
+    sorted.sort();
+    median_sorted(&sorted)
+}
+
+/// Detect anomalies with an exact-integer median/MAD rule.
+pub fn detect_anomalies(points: &Json, threshold_milli: u64) -> Result<Json, String> {
+    if threshold_milli < MIN_THRESHOLD_MILLI || threshold_milli > MAX_THRESHOLD_MILLI {
+        return Err(format!("threshold_milli must be in [{}, {}]", MIN_THRESHOLD_MILLI, MAX_THRESHOLD_MILLI));
+    }
+    let parsed = parse_points(points)?;
+    let mut values: Vec<u64> = Vec::new();
+    for (_ts, value) in &parsed {
+        values.push(*value);
+    }
+    let Some(median) = median_of(&values) else {
+        return Ok(Json::from_entries(vec![
+            ("schema_version", Json::s("lattice.causal_anomaly.v1")),
+            ("method", Json::s("median_mad_integer")),
+            ("threshold_milli", Json::u(threshold_milli)),
+            ("median", Json::Null),
+            ("mad", Json::Null),
+            ("scale_milli", Json::Null),
+            ("anomalies", Json::Arr(Vec::new())),
+            ("count", Json::u(0)),
+            ("note", Json::s("No points supplied; no anomaly can be computed.")),
+        ]));
+    };
+    let mut deviations: Vec<u64> = Vec::new();
+    for value in &values {
+        let diff = if *value >= median { *value - median } else { median - *value };
+        deviations.push(diff);
+    }
+    let mad = median_of(&deviations).unwrap_or(0);
+    let scale_milli = ((mad as u128) * 1483u128 / 1000u128) as u64;
+    let mut anomalies: Vec<Json> = Vec::new();
+    let mut count: u64 = 0;
+    for (index, (ts, value)) in parsed.iter().enumerate() {
+        let diff = if *value >= median { *value - median } else { median - *value };
+        let flagged = if mad > 0 {
+            ((diff as u128) * 1000u128 / (mad as u128)) >= threshold_milli as u128
+        } else {
+            diff > 0
+        };
+        if flagged {
+            count += 1;
+            if anomalies.len() < MAX_ANOMALIES {
+                let score_milli = if mad > 0 {
+                    opt_u(Some(((diff as u128) * 1000u128 / (mad as u128)) as u64))
+                } else {
+                    Json::Null
+                };
+                anomalies.push(Json::from_entries(vec![
+                    ("index", Json::u(index as u64)),
+                    ("timestamp_utc", Json::s(ts)),
+                    ("value", Json::u(*value)),
+                    ("score_milli", score_milli),
+                    ("deviation", Json::u(diff)),
+                    ("direction", Json::s(if *value > median { "above" } else { "below" })),
+                ]));
+            }
+        }
+    }
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.causal_anomaly.v1")),
+        ("method", Json::s("median_mad_integer")),
+        ("threshold_milli", Json::u(threshold_milli)),
+        ("median", Json::u(median)),
+        ("mad", Json::u(mad)),
+        ("scale_milli", Json::u(scale_milli)),
+        ("sample_count", Json::u(values.len() as u64)),
+        ("anomalies", Json::Arr(anomalies)),
+        ("count", Json::u(count)),
+        ("truncated", Json::b(count > MAX_ANOMALIES as u64)),
+        ("note", Json::s("Statistical detection of anomalous values relative to the median; it does not imply a cause.")),
+    ]))
+}
+
+fn summary_stats(parsed: &[(String, u64)]) -> Json {
+    let mut values: Vec<u64> = Vec::new();
+    let mut sum: u128 = 0;
+    for (_ts, value) in parsed {
+        values.push(*value);
+        sum += *value as u128;
+    }
+    if values.is_empty() {
+        return Json::from_entries(vec![
+            ("count", Json::u(0)),
+            ("min", Json::Null),
+            ("max", Json::Null),
+            ("median", Json::Null),
+            ("mean_milli", Json::Null),
+        ]);
+    }
+    values.sort();
+    let median = median_sorted(&values).unwrap_or(0);
+    let mean_milli = (sum * 1000u128 / values.len() as u128) as u64;
+    Json::from_entries(vec![
+        ("count", Json::u(values.len() as u64)),
+        ("min", Json::u(values[0])),
+        ("max", Json::u(values[values.len() - 1])),
+        ("median", Json::u(median)),
+        ("mean_milli", Json::u(mean_milli)),
+    ])
+}
+
+fn parse_series(series: &Json) -> Result<(String, Vec<(String, u64)>), String> {
+    let Some(metric) = series.get_str("metric") else {
+        return Err(String::from("series is missing metric"));
+    };
+    let Some(points) = series.get("points") else {
+        return Err(format!("series '{}' is missing points", metric));
+    };
+    Ok((String::from(metric), parse_points(points)?))
+}
+
+/// Pearson correlation on timestamps present in both series (no interpolation).
+pub fn correlate(series_a: &Json, series_b: &Json) -> Result<Json, String> {
+    let (metric_a, points_a) = parse_series(series_a)?;
+    let (metric_b, points_b) = parse_series(series_b)?;
+    let mut xs: Vec<f64> = Vec::new();
+    let mut ys: Vec<f64> = Vec::new();
+    for (ts_a, value_a) in &points_a {
+        for (ts_b, value_b) in &points_b {
+            if ts_a == ts_b {
+                xs.push(*value_a as f64);
+                ys.push(*value_b as f64);
+            }
+        }
+    }
+    let paired = xs.len();
+    let mut pearson: Json = Json::Null;
+    let mut status = "insufficient_or_constant";
+    if paired >= 2 {
+        let mut sum_x = 0.0f64;
+        let mut sum_y = 0.0f64;
+        for i in 0..paired {
+            sum_x += xs[i];
+            sum_y += ys[i];
+        }
+        let mean_x = sum_x / (paired as f64);
+        let mean_y = sum_y / (paired as f64);
+        let mut cov = 0.0f64;
+        let mut var_x = 0.0f64;
+        let mut var_y = 0.0f64;
+        for i in 0..paired {
+            let dx = xs[i] - mean_x;
+            let dy = ys[i] - mean_y;
+            cov += dx * dy;
+            var_x += dx * dx;
+            var_y += dy * dy;
+        }
+        if var_x > 0.0 && var_y > 0.0 {
+            let denom = (var_x * var_y).sqrt();
+            if denom > 0.0 {
+                let raw = cov / denom;
+                if raw.is_finite() {
+                    let clamped = if raw > 1.0 { 1.0 } else if raw < -1.0 { -1.0 } else { raw };
+                    pearson = Json::Num(format!("{:.4}", clamped));
+                    status = "computed";
+                }
+            }
+        }
+    }
+    Ok(Json::from_entries(vec![
+        ("metric_a", Json::s(&metric_a)),
+        ("metric_b", Json::s(&metric_b)),
+        ("paired_samples", Json::u(paired as u64)),
+        ("pearson_r", pearson),
+        ("status", Json::s(status)),
+        ("causal_interpretation", Json::s("none")),
+        ("note", Json::s("Descriptive correlation on exact shared timestamps. It does not establish causation.")),
+    ]))
+}
+
+/// Merge events and series observations into one time-ordered timeline.
+pub fn build_timeline(events: &Json, series: &Json) -> Result<Json, String> {
+    let mut timeline: Vec<Json> = Vec::new();
+    if let Some(event_items) = events.as_array() {
+        if event_items.len() > 5000 {
+            return Err(String::from("events array exceeds limit of 5000"));
+        }
+        for event in event_items {
+            let Some(ts) = event.get_str("timestamp_utc") else {
+                return Err(String::from("event is missing timestamp_utc"));
+            };
+            timeline.push(Json::from_entries(vec![
+                ("kind", Json::s("event")),
+                ("timestamp_utc", Json::s(ts)),
+                ("source", Json::s(event.get_str("source").unwrap_or("unknown"))),
+                ("label", Json::s(event.get_str("kind").unwrap_or("event"))),
+                ("payload", event.get("payload").cloned().unwrap_or_else(Json::object)),
+            ]));
+        }
+    } else if !events.is_null() {
+        return Err(String::from("events must be an array or null"));
+    }
+    if let Some(series_items) = series.as_array() {
+        if series_items.len() > 64 {
+            return Err(String::from("series array exceeds limit of 64"));
+        }
+        for item in series_items {
+            let (metric, points) = parse_series(item)?;
+            for (ts, value) in points {
+                timeline.push(Json::from_entries(vec![
+                    ("kind", Json::s("observation")),
+                    ("timestamp_utc", Json::s(&ts)),
+                    ("source", Json::s("observation")),
+                    ("label", Json::s(&metric)),
+                    ("value", Json::u(value)),
+                ]));
+            }
+        }
+    } else if !series.is_null() {
+        return Err(String::from("series must be an array or null"));
+    }
+    timeline.sort_by(|a, b| {
+        let ta = a.get_str("timestamp_utc").unwrap_or("");
+        let tb = b.get_str("timestamp_utc").unwrap_or("");
+        ta.cmp(tb)
+    });
+    let total = timeline.len();
+    let mut limited: Vec<Json> = Vec::new();
+    for item in timeline {
+        if limited.len() >= MAX_TIMELINE {
+            break;
+        }
+        limited.push(item);
+    }
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s(TIMELINE_SCHEMA)),
+        ("entry_count", Json::u(limited.len() as u64)),
+        ("total_entries", Json::u(total as u64)),
+        ("entries", Json::Arr(limited)),
+        ("truncated", Json::b(total > MAX_TIMELINE)),
+    ]))
+}
+
+/// Descriptive comparison of the median of two series. Causal claim: none.
+pub fn compare_series(baseline_points: &Json, candidate_points: &Json) -> Result<Json, String> {
+    let base = parse_points(baseline_points)?;
+    let cand = parse_points(candidate_points)?;
+    let base_stats = summary_stats(&base);
+    let cand_stats = summary_stats(&cand);
+    let difference: Json = match (base_stats.get_u64("median"), cand_stats.get_u64("median")) {
+        (Some(a), Some(b)) => Json::Num(format!("{}", (b as i128) - (a as i128))),
+        _ => Json::Null,
+    };
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s("lattice.causal_series_comparison.v1")),
+        ("baseline", base_stats),
+        ("candidate", cand_stats),
+        ("median_difference_candidate_minus_baseline", difference),
+        ("status", Json::s(if base.is_empty() || cand.is_empty() { "INSUFFICIENT_DATA" } else { "COMPARED" })),
+        ("causal_interpretation", Json::s("none")),
+        ("note", Json::s("Descriptive comparison only; differences may depend on unmeasured confounders.")),
+    ]))
+}
+
+/// Build a SPECULATIVE hypothesis document. It is never an established cause.
+pub fn hypothesis(observation: &str, candidate_cause: &str, evidence: &Json) -> Result<Json, String> {
+    let obs = observation.trim();
+    let cause = candidate_cause.trim();
+    if obs.is_empty() || obs.len() > 512 {
+        return Err(String::from("observation must be 1..=512 characters"));
+    }
+    if cause.is_empty() || cause.len() > 512 {
+        return Err(String::from("candidate_cause must be 1..=512 characters"));
+    }
+    let digest = integrity::hash_document_hex(evidence);
+    let hypothesis_id = format!("hypothesis_{}", &digest[0..12]);
+    let mut controls: Vec<Json> = Vec::new();
+    controls.push(Json::s("Run a controlled experiment varying only the candidate cause."));
+    controls.push(Json::s("Repeat runs in randomized order and record potential confounders."));
+    controls.push(Json::s("Collect independent telemetry sources with synchronized timestamps."));
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s(HYPOTHESIS_SCHEMA)),
+        ("hypothesis_id", Json::s(&hypothesis_id)),
+        ("created_at_utc", Json::s(&time::utc_now())),
+        ("observation", Json::s(obs)),
+        ("candidate_cause", Json::s(cause)),
+        ("status", Json::s("SPECULATIVE")),
+        ("causal_claim", Json::s("not_established")),
+        ("confidence", Json::s("none")),
+        ("evidence", evidence.clone()),
+        ("counterevidence", Json::Arr(Vec::new())),
+        ("suggested_controls", Json::Arr(controls)),
+        ("note", Json::s("This is a hypothesis for further controlled experiments, not a causal finding.")),
+    ]))
+}
+
+/// Run anomaly detection, summary statistics and (when flagged) a speculative
+/// hypothesis over one integer metric series.
+pub fn analyze_points(metric: &str, points: &Json) -> Result<Json, String> {
+    if metric.trim().is_empty() || metric.len() > 128 {
+        return Err(String::from("metric name must be 1..=128 characters"));
+    }
+    let parsed = parse_points(points)?;
+    let anomalies = detect_anomalies(points, 3500)?;
+    let stats = summary_stats(&parsed);
+    let count = anomalies.get_u64("count").unwrap_or(0);
+    let mut hypotheses: Vec<Json> = Vec::new();
+    if count > 0 {
+        let evidence = Json::from_entries(vec![
+            ("metric", Json::s(metric)),
+            ("sample_count", Json::u(parsed.len() as u64)),
+            ("median", anomalies.get("median").cloned().unwrap_or(Json::Null)),
+            ("mad", anomalies.get("mad").cloned().unwrap_or(Json::Null)),
+            ("anomaly_count", Json::u(count)),
+        ]);
+        let observation = format!("{} statistical anomalies detected in metric '{}' relative to its median", count, metric);
+        hypotheses.push(hypothesis(&observation, "unmeasured host activity or workload change (candidate only)", &evidence)?);
+    }
+    Ok(Json::from_entries(vec![
+        ("schema_version", Json::s(ANALYSIS_SCHEMA)),
+        ("metric", Json::s(metric)),
+        ("generated_at_utc", Json::s(&time::utc_now())),
+        ("stats", stats),
+        ("anomalies", anomalies),
+        ("hypotheses", Json::Arr(hypotheses)),
+        ("causal_claim", Json::s("not_established")),
+        ("note", Json::s("Descriptive analysis only. Hypotheses are SPECULATIVE and require controlled experiments; correlation and anomalies do not establish causation.")),
+    ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn series(values: &[u64]) -> Json {
+        let mut points: Vec<Json> = Vec::new();
+        for (index, value) in values.iter().enumerate() {
+            points.push(Json::from_entries(vec![
+                ("timestamp_utc", Json::s(&format!("2026-01-01T00:00:{:02}.000Z", index))),
+                ("value", Json::u(*value)),
+            ]));
+        }
+        Json::Arr(points)
+    }
+
+    #[test]
+    fn anomaly_detection_finds_large_outlier() {
+        let points = series(&[100, 101, 100, 99, 100, 500]);
+        let report = detect_anomalies(&points, 3500).expect("anomalies");
+        assert_eq!(report.get_u64("count"), Some(1));
+        let anomalies = report.get_array("anomalies").expect("array");
+        assert_eq!(anomalies[0].get_u64("value"), Some(500));
+    }
+
+    #[test]
+    fn correlation_is_descriptive_and_exact_timestamp_only() {
+        let a = Json::from_entries(vec![
+            ("metric", Json::s("a")),
+            ("points", series(&[1, 2, 3, 4])),
+        ]);
+        let b = Json::from_entries(vec![
+            ("metric", Json::s("b")),
+            ("points", series(&[2, 4, 6, 8])),
+        ]);
+        let result = correlate(&a, &b).expect("correlation");
+        assert_eq!(result.get_u64("paired_samples"), Some(4));
+        assert_eq!(result.get_str("status"), Some("computed"));
+        assert_eq!(result.get_str("causal_interpretation"), Some("none"));
+    }
+
+    #[test]
+    fn analysis_never_claims_causation() {
+        let points = series(&[10, 10, 10, 10, 90]);
+        let report = analyze_points("cpu.busy_since_boot_ppm", &points).expect("analysis");
+        assert_eq!(report.get_str("causal_claim"), Some("not_established"));
+        let hyps = report.get_array("hypotheses").expect("hypotheses");
+        assert_eq!(hyps.len(), 1);
+        assert_eq!(hyps[0].get_str("status"), Some("SPECULATIVE"));
+        assert_eq!(hyps[0].get_str("causal_claim"), Some("not_established"));
+    }
+}

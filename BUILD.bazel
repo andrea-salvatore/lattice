@@ -1,0 +1,3 @@
+# Root package for LATTICE. The verified Rattle core is in //core and the
+# Rattle-only terminal application is in //app. There is no Python runtime,
+# SQLite backend or GUI component in this repository.

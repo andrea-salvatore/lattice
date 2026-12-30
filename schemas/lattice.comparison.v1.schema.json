@@ -1,0 +1,421 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LATTICE Comparison Artifact v1",
+  "description": "Derived comparison between simulated and observed CPU time, with relative error, outcome against a declared tolerance and optional CPU utilization diagnostics from /proc/stat counters.",
+  "$defs": {
+    "hash_ref": {
+      "type": "object",
+      "required": [
+        "algorithm",
+        "domain",
+        "canonicalization",
+        "bytes",
+        "sha256"
+      ],
+      "properties": {
+        "algorithm": {
+          "const": "sha256"
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "canonicalization": {
+          "type": "string",
+          "minLength": 1
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  },
+  "type": "object",
+  "required": [
+    "schema_version",
+    "created_at_utc",
+    "epistemic_class",
+    "primary",
+    "diagnostic_utilization",
+    "boundary_observation",
+    "references",
+    "limitations"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "lattice.comparison.v1"
+    },
+    "created_at_utc": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+    },
+    "epistemic_class": {
+      "const": "DERIVED"
+    },
+    "primary": {
+      "type": "object",
+      "required": [
+        "metric",
+        "work_units",
+        "predicted_ns",
+        "predicted_epistemic",
+        "observed_ns",
+        "observed_epistemic",
+        "error_ns_observed_minus_predicted",
+        "abs_error_ns",
+        "relative_error_ppm",
+        "relative_error_ratio_source",
+        "relative_error_definition",
+        "tolerance_ppm",
+        "tolerance_basis",
+        "within_tolerance",
+        "status",
+        "interpretation"
+      ],
+      "properties": {
+        "metric": {
+          "const": "target_workload_cpu_time_ns"
+        },
+        "work_units": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "predicted_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "predicted_epistemic": {
+          "const": "SIMULATED"
+        },
+        "observed_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "observed_epistemic": {
+          "const": "OBSERVED"
+        },
+        "error_ns_observed_minus_predicted": {
+          "type": "integer"
+        },
+        "abs_error_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "relative_error_ppm": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "relative_error_ratio_source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "relative_error_definition": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tolerance_ppm": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "tolerance_basis": {
+          "type": "string",
+          "minLength": 1
+        },
+        "within_tolerance": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "status": {
+          "enum": [
+            "WITHIN_TOLERANCE",
+            "OUTSIDE_TOLERANCE",
+            "INSUFFICIENT_OBSERVATION"
+          ]
+        },
+        "interpretation": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "diagnostic_utilization": {
+      "type": "object",
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "computed",
+            "unavailable",
+            "not_computed"
+          ]
+        },
+        "note": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "online_cpu_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "counter_window_ns": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "capacity_cpu_ns": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "predicted_workload_busy_ppm": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "predicted_saturated_at_capacity": {
+          "type": "boolean"
+        },
+        "predicted_assumption": {
+          "type": "string"
+        },
+        "observed_aggregate_busy_ppm": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "observed_minus_predicted_ppm": {
+          "type": "integer"
+        },
+        "abs_difference_ppm": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "one_tick_quantization_ppm_approx": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "user_hz_assumed": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "limits": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "counter_derivation": {
+          "type": "object",
+          "required": [
+            "schema_version",
+            "epistemic_class",
+            "source_snapshots",
+            "window_ns",
+            "jiffy_deltas",
+            "busy_jiffies",
+            "idle_including_iowait_jiffies",
+            "total_jiffies",
+            "busy_ppm",
+            "computed_by",
+            "convention",
+            "quantization_note"
+          ],
+          "properties": {
+            "schema_version": {
+              "const": "lattice.cpu_counter_derivation.v1"
+            },
+            "epistemic_class": {
+              "const": "DERIVED"
+            },
+            "source_snapshots": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "window_ns": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "jiffy_deltas": {
+              "type": "object",
+              "required": [
+                "user",
+                "nice",
+                "system",
+                "idle",
+                "iowait",
+                "irq",
+                "softirq",
+                "steal"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "user": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "nice": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "system": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "idle": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "iowait": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "irq": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "softirq": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "steal": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "busy_jiffies": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "idle_including_iowait_jiffies": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "total_jiffies": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "busy_ppm": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000
+            },
+            "computed_by": {
+              "type": "string",
+              "minLength": 1
+            },
+            "convention": {
+              "type": "string",
+              "minLength": 1
+            },
+            "quantization_note": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "boundary_observation": {
+      "type": "object",
+      "required": [
+        "orchestrator_wall_ns",
+        "child_wall_ns",
+        "child_cpu_time_ns",
+        "child_wall_clock",
+        "child_cpu_clock",
+        "note"
+      ],
+      "properties": {
+        "orchestrator_wall_ns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "child_wall_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "child_cpu_time_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "child_wall_clock": {
+          "type": "string",
+          "minLength": 1
+        },
+        "child_cpu_clock": {
+          "type": "string",
+          "minLength": 1
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "references": {
+      "type": "object",
+      "required": [
+        "twin_artifact_hash",
+        "model_definition_hash",
+        "calibration_result_hash",
+        "target_result_hash",
+        "capture_hash",
+        "snapshot_hashes"
+      ],
+      "properties": {
+        "twin_artifact_hash": {
+          "$ref": "#/$defs/hash_ref"
+        },
+        "model_definition_hash": {
+          "$ref": "#/$defs/hash_ref"
+        },
+        "calibration_result_hash": {
+          "$ref": "#/$defs/hash_ref"
+        },
+        "target_result_hash": {
+          "$ref": "#/$defs/hash_ref"
+        },
+        "capture_hash": {
+          "$ref": "#/$defs/hash_ref"
+        },
+        "snapshot_hashes": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "$ref": "#/$defs/hash_ref"
+          }
+        }
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}

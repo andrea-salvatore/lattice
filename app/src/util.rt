@@ -1,0 +1,247 @@
+#![dialect(Rust)]
+
+//! Small shared helpers: safe environment access, paths, IDs, and numbers.
+
+use std::collections::BTreeMap;
+
+pub fn env_or(name: &str, fallback: &str) -> String {
+    match std::env::var(name) {
+        Ok(value) => value,
+        Err(_) => String::from(fallback),
+    }
+}
+
+pub fn env_opt(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => {
+            if value.is_empty() { None } else { Some(value) }
+        }
+        Err(_) => None,
+    }
+}
+
+pub fn path_join(base: &str, child: &str) -> String {
+    if base.ends_with('/') {
+        format!("{}{}", base, child)
+    } else {
+        format!("{}/{}", base, child)
+    }
+}
+
+pub fn dir_exists(path: &str) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.is_dir(),
+        Err(_) => false,
+    }
+}
+
+pub fn file_exists(path: &str) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.is_file(),
+        Err(_) => false,
+    }
+}
+
+pub fn read_trim(path: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(String::from(text.trim())),
+        Err(_) => None,
+    }
+}
+
+pub fn read_first_line(path: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    return Some(String::from(trimmed));
+                }
+            }
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+pub fn ensure_dir(path: &str) -> Result<(), String> {
+    match std::fs::create_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(format!("cannot create directory {}: {}", path, error)),
+    }
+}
+
+/// Find the project root from an explicit hint, LATTICE_ROOT, or the current directory.
+pub fn project_root() -> String {
+    if let Some(root) = env_opt("LATTICE_ROOT") {
+        return root;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut probe = cwd.display().to_string();
+        for _ in 0..8 {
+            if file_exists(&path_join(&probe, "MODULE.bazel")) && dir_exists(&path_join(&probe, "app")) {
+                return probe;
+            }
+            match std::path::Path::new(&probe).parent() {
+                Some(parent) => {
+                    let next = parent.display().to_string();
+                    if next == probe || next.is_empty() {
+                        break;
+                    }
+                    probe = next;
+                }
+                None => break,
+            }
+        }
+    }
+    String::from(".")
+}
+
+pub fn home_dir() -> String {
+    if let Some(home) = env_opt("HOME") {
+        return home;
+    }
+    match std::env::home_dir() {
+        Some(path) => path.display().to_string(),
+        None => String::from("/tmp"),
+    }
+}
+
+/// XDG data root for LATTICE sessions and settings; override with LATTICE_DATA_DIR.
+pub fn data_root() -> String {
+    if let Some(root) = env_opt("LATTICE_DATA_DIR") {
+        return root;
+    }
+    if let Some(xdg) = env_opt("XDG_DATA_HOME") {
+        return path_join(&xdg, "lattice");
+    }
+    path_join(&path_join(&home_dir(), ".local"), "share/lattice")
+}
+
+/// Runtime directory for heartbeat and process coordination; override with LATTICE_RUNTIME_DIR.
+pub fn runtime_root() -> String {
+    if let Some(root) = env_opt("LATTICE_RUNTIME_DIR") {
+        return root;
+    }
+    if let Some(xdg) = env_opt("XDG_RUNTIME_DIR") {
+        return path_join(&xdg, "lattice");
+    }
+    format!("/tmp/lattice-{}", std::process::id())
+}
+
+pub fn config_file() -> String {
+    if let Some(path) = env_opt("LATTICE_CONFIG_FILE") {
+        return path;
+    }
+    if let Some(xdg) = env_opt("XDG_CONFIG_HOME") {
+        return path_join(&path_join(&xdg, "lattice"), "config.json");
+    }
+    path_join(&path_join(&path_join(&home_dir(), ".config"), "lattice"), "config.json")
+}
+
+pub fn log_dir() -> String {
+    if let Some(xdg) = env_opt("XDG_STATE_HOME") {
+        return path_join(&path_join(&xdg, "lattice"), "logs");
+    }
+    path_join(&path_join(&path_join(&home_dir(), ".local"), "state/lattice"), "logs")
+}
+
+pub fn parse_u64_or(text: &str, fallback: u64) -> u64 {
+    match text.trim().parse::<u64>() {
+        Ok(value) => value,
+        Err(_) => fallback,
+    }
+}
+
+pub fn parse_u64(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok()
+}
+
+pub fn parse_usize_or(text: &str, fallback: usize) -> usize {
+    match text.trim().parse::<usize>() {
+        Ok(value) => value,
+        Err(_) => fallback,
+    }
+}
+
+/// Parse a decimal number with up to three fractional digits into thousandths.
+pub fn parse_milli(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    let mut parts = trimmed.split('.');
+    let whole_text = parts.next().unwrap_or("0");
+    let frac_text = parts.next().unwrap_or("");
+    let whole = parse_u64(whole_text)?;
+    let mut frac: u64 = 0;
+    let frac_bytes = frac_text.as_bytes();
+    for index in 0..3 {
+        frac *= 10;
+        if index < frac_bytes.len() && frac_bytes[index].is_ascii_digit() {
+            frac += (frac_bytes[index] - b'0') as u64;
+        }
+    }
+    Some(whole.saturating_mul(1000).saturating_add(frac))
+}
+
+/// Parse a decimal number with up to nine fractional digits into billionths.
+pub fn parse_nano_fraction(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    let mut parts = trimmed.split('.');
+    let whole = parse_u64(parts.next().unwrap_or("0"))?;
+    let frac_text = parts.next().unwrap_or("");
+    let mut frac: u64 = 0;
+    let frac_bytes = frac_text.as_bytes();
+    for index in 0..9 {
+        frac *= 10;
+        if index < frac_bytes.len() && frac_bytes[index].is_ascii_digit() {
+            frac += (frac_bytes[index] - b'0') as u64;
+        }
+    }
+    Some(whole.saturating_mul(1_000_000_000).saturating_add(frac))
+}
+
+pub fn sanitize_token(text: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch);
+        }
+    }
+    if out.is_empty() { String::from(fallback) } else { out }
+}
+
+pub fn sorted_keys(map: &BTreeMap<String, String>) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for key in map.keys() {
+        keys.push(key.clone());
+    }
+    keys
+}
+
+pub fn local_and_utc_note() -> String {
+    String::from("All persisted timestamps are UTC (ISO-8601 with milliseconds).")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal_parsers_are_exact() {
+        assert_eq!(parse_milli("0.15"), Some(150));
+        assert_eq!(parse_milli("12"), Some(12000));
+        assert_eq!(parse_milli("3.1x"), Some(3100));
+        assert_eq!(parse_nano_fraction("1.25"), Some(1_250_000_000));
+    }
+
+    #[test]
+    fn token_sanitizer_blocks_path_characters() {
+        assert_eq!(sanitize_token("a/b..c", "x"), "ab..c");
+        assert_eq!(sanitize_token("///", "x"), "x");
+    }
+}

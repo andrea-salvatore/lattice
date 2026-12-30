@@ -1,0 +1,288 @@
+#![dialect(Rust)]
+
+//! Global user configuration stored as JSON under `~/.config/lattice/config.json`
+//! (or XDG_CONFIG_HOME / LATTICE_CONFIG_FILE). Defaults are always explicit;
+//! invalid values are rejected instead of silently coerced. Settings contain no
+//! secrets and no machine-specific paths are compiled into the application.
+
+use crate::json::{self, Json};
+use crate::storage;
+use crate::util;
+
+pub const CONFIG_SCHEMA: &str = "lattice.config.v1";
+
+pub fn config_path() -> String {
+    util::config_file()
+}
+
+/// Effective default configuration. Storage and paths are resolved at read time
+/// so environment overrides (XDG, LATTICE_DATA_DIR) remain functional.
+pub fn defaults() -> Json {
+    Json::from_entries(vec![
+        ("schema_version", Json::s(CONFIG_SCHEMA)),
+        ("language", Json::s("en")),
+        ("tolerance_ppm", Json::u(200_000)),
+        ("calibration_iterations", Json::u(500_000)),
+        ("target_iterations", Json::u(2_000_000)),
+        ("sample_gap_ms", Json::u(200)),
+        ("telemetry_interval_ms", Json::u(500)),
+        ("telemetry_samples", Json::u(5)),
+        ("default_workload", Json::s("cpu")),
+        ("default_workload_units", Json::u(100_000)),
+        ("fault_magnitude_milli", Json::u(500)),
+        ("fault_scenario", Json::s("delay")),
+        ("simulated_only_faults", Json::b(true)),
+        ("max_jobs", Json::u(2)),
+        ("storage_root", Json::s(&storage::default_root())),
+        ("theme", Json::s("terminal")),
+        ("auto_seal_sessions", Json::b(false)),
+        ("note", Json::s("User settings only. Contains no credentials or secrets.")),
+    ])
+}
+
+fn valid_key(key: &str) -> bool {
+    matches!(
+        key,
+        "tolerance_ppm"
+            | "calibration_iterations"
+            | "target_iterations"
+            | "sample_gap_ms"
+            | "telemetry_interval_ms"
+            | "telemetry_samples"
+            | "default_workload"
+            | "default_workload_units"
+            | "fault_magnitude_milli"
+            | "fault_scenario"
+            | "max_jobs"
+            | "storage_root"
+            | "theme"
+            | "auto_seal_sessions"
+    )
+}
+
+/// Validate a value for a known settings key and return the normalised value.
+pub fn validate_value(key: &str, raw: &str) -> Result<Json, String> {
+    let trimmed = raw.trim();
+    match key {
+        "tolerance_ppm" => {
+            let value = util::parse_u64(trimmed).ok_or("tolerance_ppm must be an integer in [0, 1000000]")?;
+            if value > 1_000_000 {
+                return Err(String::from("tolerance_ppm must be in [0, 1000000]"));
+            }
+            Ok(Json::u(value))
+        }
+        "calibration_iterations" => {
+            let value = util::parse_u64(trimmed).ok_or("calibration_iterations must be an integer in [1, 10000000]")?;
+            if value == 0 || value > 10_000_000 {
+                return Err(String::from("calibration_iterations must be in [1, 10000000]"));
+            }
+            Ok(Json::u(value))
+        }
+        "target_iterations" => {
+            let value = util::parse_u64(trimmed).ok_or("target_iterations must be an integer in [1, 50000000]")?;
+            if value == 0 || value > 50_000_000 {
+                return Err(String::from("target_iterations must be in [1, 50000000]"));
+            }
+            Ok(Json::u(value))
+        }
+        "sample_gap_ms" => {
+            let value = util::parse_u64(trimmed).ok_or("sample_gap_ms must be an integer in [0, 10000]")?;
+            if value > 10_000 {
+                return Err(String::from("sample_gap_ms must be in [0, 10000]"));
+            }
+            Ok(Json::u(value))
+        }
+        "telemetry_interval_ms" => {
+            let value = util::parse_u64(trimmed).ok_or("telemetry_interval_ms must be an integer in [100, 60000]")?;
+            if value < 100 || value > 60_000 {
+                return Err(String::from("telemetry_interval_ms must be in [100, 60000]"));
+            }
+            Ok(Json::u(value))
+        }
+        "telemetry_samples" => {
+            let value = util::parse_u64(trimmed).ok_or("telemetry_samples must be an integer in [1, 1000]")?;
+            if value == 0 || value > 1_000 {
+                return Err(String::from("telemetry_samples must be in [1, 1000]"));
+            }
+            Ok(Json::u(value))
+        }
+        "default_workload" => {
+            let allowed = ["cpu", "memory", "storage", "network", "concurrent", "gpu"];
+            if !allowed.contains(&trimmed) {
+                return Err(String::from("default_workload must be one of: cpu, memory, storage, network, concurrent, gpu"));
+            }
+            Ok(Json::s(trimmed))
+        }
+        "default_workload_units" => {
+            let value = util::parse_u64(trimmed).ok_or("default_workload_units must be a positive integer")?;
+            if value == 0 || value > 50_000_000 {
+                return Err(String::from("default_workload_units must be in [1, 50000000]"));
+            }
+            Ok(Json::u(value))
+        }
+        "fault_magnitude_milli" => {
+            let value = util::parse_u64(trimmed).ok_or("fault_magnitude_milli must be an integer in [0, 100000]")?;
+            if value > 100_000 {
+                return Err(String::from("fault_magnitude_milli must be in [0, 100000]"));
+            }
+            Ok(Json::u(value))
+        }
+        "fault_scenario" => {
+            let allowed = ["delay", "packet_loss", "buffer_corruption", "io_error", "resource_saturation", "component_unavailable", "crash", "malformed_input"];
+            if !allowed.contains(&trimmed) {
+                return Err(String::from("unknown fault_scenario"));
+            }
+            Ok(Json::s(trimmed))
+        }
+        "max_jobs" => {
+            let value = util::parse_u64(trimmed).ok_or("max_jobs must be an integer in [1, 64]")?;
+            if value == 0 || value > 64 {
+                return Err(String::from("max_jobs must be in [1, 64]"));
+            }
+            Ok(Json::u(value))
+        }
+        "storage_root" => {
+            if trimmed.is_empty() || trimmed.len() > 400 || !trimmed.starts_with('/') || trimmed.contains("..") {
+                return Err(String::from("storage_root must be an absolute path without '..'"));
+            }
+            Ok(Json::s(trimmed))
+        }
+        "theme" => {
+            let allowed = ["terminal", "monochrome", "compact"];
+            if !allowed.contains(&trimmed) {
+                return Err(String::from("theme must be one of: terminal, monochrome, compact"));
+            }
+            Ok(Json::s(trimmed))
+        }
+        "auto_seal_sessions" => match trimmed {
+            "true" | "1" | "yes" | "on" => Ok(Json::b(true)),
+            "false" | "0" | "no" | "off" => Ok(Json::b(false)),
+            _ => Err(String::from("auto_seal_sessions must be true or false")),
+        },
+        _ => Err(format!("unknown setting: {} (use 'settings keys')", key)),
+    }
+}
+
+/// Load settings, overlaying valid stored keys on defaults. Returns the config
+/// together with an optional warning when the stored file is unreadable or has
+/// invalid fields. Never fails hard so diagnostics remain usable.
+pub fn load_lenient() -> (Json, Option<String>) {
+    let mut config = defaults();
+    let path = config_path();
+    if !util::file_exists(&path) {
+        return (config, None);
+    }
+    match json::load(&path) {
+        Ok(stored) => {
+            let Some(map) = stored.as_object() else {
+                return (config, Some(format!("stored config {} is not a JSON object; using defaults", path)));
+            };
+            let mut warnings: Vec<String> = Vec::new();
+            for (key, value) in map {
+                if key == "schema_version" {
+                    continue;
+                }
+                if !valid_key(key) {
+                    warnings.push(format!("ignored unknown key '{}'", key));
+                    continue;
+                }
+                let text = match value {
+                    Json::Str(s) => s.clone(),
+                    Json::Num(n) => n.clone(),
+                    Json::Bool(b) => String::from(if *b { "true" } else { "false" }),
+                    _ => {
+                        warnings.push(format!("ignored invalid value for '{}'", key));
+                        continue;
+                    }
+                };
+                match validate_value(key, &text) {
+                    Ok(parsed) => config.put(key, parsed),
+                    Err(error) => warnings.push(format!("ignored '{}': {}", key, error)),
+                }
+            }
+            config.put("schema_version", Json::s(CONFIG_SCHEMA));
+            let warning = if warnings.is_empty() { None } else { Some(warnings.join("; ")) };
+            (config, warning)
+        }
+        Err(error) => (config, Some(format!("stored config {} is unreadable: {}; using defaults", path, error))),
+    }
+}
+
+pub fn load() -> Json {
+    let (config, _warning) = load_lenient();
+    config
+}
+
+pub fn save(config: &Json) -> Result<(), String> {
+    let path = config_path();
+    if let Some(parent) = std::path::Path::new(&path).parent() {
+        util::ensure_dir(&parent.display().to_string())?;
+    }
+    json::save_atomic(&path, config)
+}
+
+/// Set one key in the persisted configuration. Returns the updated config.
+pub fn set(key: &str, raw_value: &str) -> Result<Json, String> {
+    if !valid_key(key) {
+        return Err(format!("unknown setting: {} (use 'settings keys')", key));
+    }
+    let value = validate_value(key, raw_value)?;
+    let mut config = load();
+    config.put("schema_version", Json::s(CONFIG_SCHEMA));
+    config.put(key, value);
+    save(&config)?;
+    let _ = storage::STORAGE_SCHEMA;
+    Ok(config)
+}
+
+/// Reset the persisted configuration file to defaults.
+pub fn reset() -> Result<Json, String> {
+    let config = defaults();
+    save(&config)?;
+    Ok(config)
+}
+
+pub fn effective_storage_root(config: &Json) -> String {
+    match config.get_str("storage_root") {
+        Some(path) if !path.trim().is_empty() => String::from(path),
+        _ => storage::default_root(),
+    }
+}
+
+pub fn known_keys() -> Json {
+    Json::Arr(vec![
+        Json::from_entries(vec![("key", Json::s("tolerance_ppm")), ("range", Json::s("0..1000000")), ("description", Json::s("Default engineering tolerance for Twin validation in parts per million."))]),
+        Json::from_entries(vec![("key", Json::s("calibration_iterations")), ("range", Json::s("1..10000000")), ("description", Json::s("Default CPU calibration workload iterations for demo and Twin workflows."))]),
+        Json::from_entries(vec![("key", Json::s("target_iterations")), ("range", Json::s("1..50000000")), ("description", Json::s("Default target workload iterations for simulation and demo."))]),
+        Json::from_entries(vec![("key", Json::s("sample_gap_ms")), ("range", Json::s("0..10000")), ("description", Json::s("Gap between calibration/target runs in the demo."))]),
+        Json::from_entries(vec![("key", Json::s("telemetry_interval_ms")), ("range", Json::s("100..60000")), ("description", Json::s("Sampling interval for live textual telemetry."))]),
+        Json::from_entries(vec![("key", Json::s("telemetry_samples")), ("range", Json::s("1..1000")), ("description", Json::s("Default number of telemetry samples."))]),
+        Json::from_entries(vec![("key", Json::s("default_workload")), ("range", Json::s("cpu|memory|storage|network|concurrent|gpu")), ("description", Json::s("Default workload kind for Experiment Laboratory."))]),
+        Json::from_entries(vec![("key", Json::s("default_workload_units")), ("range", Json::s("1..50000000")), ("description", Json::s("Default unit count for experiments."))]),
+        Json::from_entries(vec![("key", Json::s("fault_scenario")), ("range", Json::s("one of the simulated-only scenario ids")), ("description", Json::s("Default Fault Injection Laboratory scenario."))]),
+        Json::from_entries(vec![("key", Json::s("fault_magnitude_milli")), ("range", Json::s("0..100000")), ("description", Json::s("Default simulated fault magnitude in thousandths."))]),
+        Json::from_entries(vec![("key", Json::s("max_jobs")), ("range", Json::s("1..64")), ("description", Json::s("Advisory preference for test job count; scripts also honor JOBS."))]),
+        Json::from_entries(vec![("key", Json::s("storage_root")), ("range", Json::s("absolute path")), ("description", Json::s("Rattle-native JSON store directory."))]),
+        Json::from_entries(vec![("key", Json::s("theme")), ("range", Json::s("terminal|monochrome|compact")), ("description", Json::s("Text terminal display preference."))]),
+        Json::from_entries(vec![("key", Json::s("auto_seal_sessions")), ("range", Json::s("true|false")), ("description", Json::s("Preferred session sealing behavior for workflows."))]),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_validation_are_strict() {
+        let config = defaults();
+        assert_eq!(config.get_str("schema_version"), Some(CONFIG_SCHEMA));
+        assert_eq!(config.get_u64("tolerance_ppm"), Some(200_000));
+        assert_eq!(config.get_bool("simulated_only_faults"), Some(true));
+        assert!(validate_value("tolerance_ppm", "1000000").is_ok());
+        assert!(validate_value("tolerance_ppm", "1000001").is_err());
+        assert!(validate_value("tolerance_ppm", "abc").is_err());
+        assert!(validate_value("unknown", "1").is_err());
+        assert_eq!(validate_value("auto_seal_sessions", "yes").ok().and_then(|v| v.as_bool()), Some(true));
+        assert!(validate_value("storage_root", "relative/path").is_err());
+    }
+}
